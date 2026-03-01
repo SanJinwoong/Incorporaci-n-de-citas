@@ -1,0 +1,939 @@
+---
+import { createSupabaseServerClient, createSupabaseAdminClient } from '../../lib/supabase';
+
+const supabase = createSupabaseServerClient(Astro.request, Astro.cookies);
+const { data: { user } } = await supabase.auth.getUser();
+if (!user) return Astro.redirect('/?login=true');
+
+const admin = createSupabaseAdminClient();
+const { data: profile } = await admin.from('profiles').select('*').eq('id', user.id).single();
+if (!profile || profile.role !== 'recepcionista') return Astro.redirect('/');
+
+const today = new Date().toISOString().split('T')[0];
+
+const [
+  { data: appointments },
+  { data: clients },
+  { data: pets },
+  { data: products },
+] = await Promise.all([
+  admin.from('appointments').select('*, pets(name,species,photo_url), profiles!client_id(full_name,email,phone)').order('appointment_date', { ascending: true }),
+  admin.from('profiles').select('id,full_name,email,phone,created_at').eq('role','cliente').order('full_name'),
+  admin.from('pets').select('id,name,species,breed,owner_id, profiles!owner_id(full_name)').order('name'),
+  admin.from('products').select('*').eq('is_active',true).order('name'),
+]);
+
+const todayAppts    = appointments?.filter(a => a.appointment_date?.startsWith(today)) ?? [];
+const pendingCount  = appointments?.filter(a => a.status === 'pendiente').length ?? 0;
+const confirmedCount = appointments?.filter(a => a.status === 'confirmada').length ?? 0;
+const initials = (profile.full_name ?? profile.email).slice(0,2).toUpperCase();
+---
+
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Panel Recepción — VetCare</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --navy: #0d1b2a; --navy2: #1a3a5c;
+      --blue: #2563eb; --blue-light: #dbeafe;
+      --green: #059669; --green-light: #d1fae5;
+      --amber: #d97706; --amber-light: #fef3c7;
+      --red: #dc2626; --red-light: #fee2e2;
+      --purple: #7c3aed; --purple-light: #ede9fe;
+      --bg: #f1f5f9; --white: #fff;
+      --text: #0f172a; --muted: #64748b; --border: #e2e8f0;
+      --card: #fff; --radius: 14px; --shadow: 0 1px 3px rgba(0,0,0,.08), 0 4px 16px rgba(0,0,0,.05);
+    }
+    html,body { min-height:100vh; background:var(--bg); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; color:var(--text); }
+    .layout { display:flex; min-height:100vh; }
+
+    /* SIDEBAR */
+    .sidebar { width:240px; background:var(--navy2); color:#fff; display:flex; flex-direction:column; position:sticky; top:0; height:100vh; flex-shrink:0; }
+    .sidebar-top { padding:28px 20px 20px; border-bottom:1px solid rgba(255,255,255,.08); }
+    .logo { font-size:1.3rem; font-weight:800; letter-spacing:-.02em; }
+    .logo span { color:#60a5fa; }
+    .role-badge { display:inline-block; margin-top:6px; font-size:.65rem; font-weight:700; text-transform:uppercase; letter-spacing:.1em; background:rgba(37,99,235,.3); color:#93c5fd; padding:2px 8px; border-radius:20px; }
+    .sidebar-user { padding:16px 20px; display:flex; align-items:center; gap:12px; border-bottom:1px solid rgba(255,255,255,.08); }
+    .avatar { width:38px; height:38px; border-radius:50%; background:var(--blue); display:flex; align-items:center; justify-content:center; font-size:.8rem; font-weight:700; flex-shrink:0; }
+    .user-name { font-size:.85rem; font-weight:600; }
+    .user-email { font-size:.72rem; opacity:.5; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:130px; }
+    nav { flex:1; padding:12px; overflow-y:auto; }
+    .nav-section { font-size:.65rem; font-weight:700; text-transform:uppercase; letter-spacing:.1em; opacity:.4; padding:12px 8px 6px; }
+    .nav-item { display:flex; align-items:center; gap:10px; padding:10px 12px; border-radius:10px; font-size:.875rem; font-weight:500; color:rgba(255,255,255,.7); cursor:pointer; transition:background .2s, color .2s; text-decoration:none; border:none; background:none; width:100%; }
+    .nav-item:hover { background:rgba(255,255,255,.07); color:#fff; }
+    .nav-item.active { background:rgba(37,99,235,.25); color:#93c5fd; font-weight:600; }
+    .nav-item svg { width:18px; height:18px; flex-shrink:0; }
+    .nav-badge { margin-left:auto; background:var(--amber); color:#fff; font-size:.65rem; font-weight:700; padding:2px 6px; border-radius:20px; }
+    .sidebar-bottom { padding:16px 12px; border-top:1px solid rgba(255,255,255,.08); }
+
+    /* MAIN */
+    .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+    .topbar { background:var(--white); border-bottom:1px solid var(--border); padding:0 32px; height:60px; display:flex; align-items:center; justify-content:space-between; position:sticky; top:0; z-index:10; }
+    .topbar-title { font-size:1rem; font-weight:700; }
+    .topbar-date { font-size:.8rem; color:var(--muted); background:var(--bg); padding:6px 12px; border-radius:8px; }
+    .content { padding:28px 32px; flex:1; }
+
+    /* CARDS & GRID */
+    .card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); }
+    .card-header { padding:20px 24px 0; display:flex; align-items:center; justify-content:space-between; }
+    .card-title { font-size:.95rem; font-weight:700; }
+    .card-body { padding:20px 24px; }
+    .stats-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:16px; margin-bottom:24px; }
+    .stat-card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); padding:20px; display:flex; align-items:flex-start; gap:14px; }
+    .stat-icon { width:44px; height:44px; border-radius:12px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+    .stat-icon svg { width:22px; height:22px; }
+    .stat-value { font-size:1.6rem; font-weight:800; line-height:1; }
+    .stat-label { font-size:.78rem; color:var(--muted); margin-top:4px; }
+    .two-col { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+    .section { display:none; }
+    .section.active { display:block; }
+
+    /* AGENDA */
+    .agenda-list { display:flex; flex-direction:column; gap:10px; }
+    .agenda-item { background:var(--card); border-radius:12px; border:1px solid var(--border); padding:14px 18px; display:grid; grid-template-columns:60px 52px 1fr auto; align-items:center; gap:16px; transition:box-shadow .2s; }
+    .agenda-item:hover { box-shadow:var(--shadow); }
+    .agenda-time { font-size:.85rem; font-weight:700; color:var(--blue); text-align:center; }
+    .agenda-info-name { font-size:.9rem; font-weight:600; }
+    .agenda-info-sub { font-size:.75rem; color:var(--muted); margin-top:2px; }
+    .agenda-actions { display:flex; gap:6px; }
+
+    /* CALENDAR */
+    .r-cal-wrap { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); overflow:hidden; margin-bottom:28px; }
+    .r-cal-header { padding:16px 24px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--border); }
+    .r-cal-month { font-size:1.15rem; font-weight:800; }
+    .r-cal-nav { display:flex; gap:4px; }
+    .r-cal-nav-btn { width:32px; height:32px; border:1px solid var(--border); border-radius:8px; background:none; cursor:pointer; display:flex; align-items:center; justify-content:center; transition:background .2s; }
+    .r-cal-nav-btn:hover { background:var(--bg); }
+    .r-cal-nav-btn svg { width:14px; height:14px; color:var(--muted); }
+    .r-cal-grid { display:grid; grid-template-columns:repeat(7,1fr); }
+    .r-cal-dow { text-align:center; font-size:.68rem; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); padding:8px 4px 6px; background:var(--bg); border-bottom:1px solid var(--border); }
+    .r-cal-day { min-height:96px; padding:5px 4px 4px; border-right:1px solid var(--border); border-bottom:1px solid var(--border); overflow:hidden; min-width:0; }
+    .r-cal-day:nth-child(7n) { border-right:none; }
+    .r-cal-day:hover { background:#fafbfc; }
+    .r-cal-dn { font-size:.75rem; font-weight:600; display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px; border-radius:50%; margin-bottom:3px; }
+    .r-cal-day.other-month .r-cal-dn { color:#d1d5db; }
+    .r-cal-day.today .r-cal-dn { background:var(--blue); color:#fff; font-weight:800; }
+    .r-cal-chip { display:flex; align-items:center; gap:4px; height:22px; border-radius:5px; padding:0 6px 0 3px; margin-bottom:2px; cursor:pointer; overflow:hidden; min-width:0; transition:filter .15s; }
+    .r-cal-chip:hover { filter:brightness(.93); }
+    .r-cal-chip.status-cancelada { opacity:.45; }
+    .r-cal-chip-avatar { width:14px; height:14px; border-radius:50%; object-fit:cover; flex-shrink:0; border:1.5px solid rgba(255,255,255,.7); }
+    .r-cal-chip-avatar-svg { width:14px; height:14px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; }
+    .r-cal-chip-text { font-size:.62rem; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1; }
+    .r-cal-more { font-size:.6rem; color:var(--muted); font-weight:600; padding:1px 4px; margin-top:1px; }
+    .badge { display:inline-flex; align-items:center; padding:3px 10px; border-radius:20px; font-size:.7rem; font-weight:700; }
+    .badge-pending   { background:var(--amber-light);  color:var(--amber); }
+    .badge-confirmed { background:var(--green-light);  color:var(--green); }
+    .badge-cancelled { background:var(--red-light);    color:var(--red); }
+    .badge-completed { background:#e0e7ff;             color:#4338ca; }
+
+    /* TABLE */
+    .data-table { width:100%; border-collapse:collapse; }
+    .data-table th { text-align:left; font-size:.72rem; font-weight:700; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); padding:10px 16px; border-bottom:2px solid var(--border); }
+    .data-table td { padding:12px 16px; font-size:.875rem; border-bottom:1px solid var(--border); vertical-align:middle; }
+    .data-table tr:last-child td { border-bottom:none; }
+    .data-table tr:hover td { background:var(--bg); }
+    .tbl-avatar { width:32px; height:32px; border-radius:50%; background:var(--blue-light); color:var(--blue); display:inline-flex; align-items:center; justify-content:center; font-size:.75rem; font-weight:700; }
+
+    /* FORMS */
+    .form-row { margin-bottom:16px; }
+    .form-label { display:block; font-size:.8rem; font-weight:600; color:var(--muted); margin-bottom:6px; }
+    .form-input, .form-select, .form-textarea { width:100%; padding:10px 14px; border:1.5px solid var(--border); border-radius:10px; font-size:.875rem; font-family:inherit; outline:none; transition:border-color .2s; background:var(--bg); }
+    .form-input:focus, .form-select:focus, .form-textarea:focus { border-color:var(--blue); background:#fff; }
+    .form-grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .form-grid-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; }
+
+    /* BUTTONS */
+    .btn { display:inline-flex; align-items:center; gap:8px; padding:10px 20px; border-radius:10px; font-size:.875rem; font-weight:600; cursor:pointer; transition:all .2s; border:none; font-family:inherit; }
+    .btn-primary { background:var(--blue); color:#fff; }
+    .btn-primary:hover { background:#1d4ed8; }
+    .btn-success { background:var(--green); color:#fff; }
+    .btn-success:hover { background:#047857; }
+    .btn-secondary { background:var(--bg); color:var(--text); border:1.5px solid var(--border); }
+    .btn-secondary:hover { background:var(--border); }
+    .btn-sm { padding:6px 12px; font-size:.78rem; border-radius:8px; }
+    .btn-icon { width:32px; height:32px; border-radius:8px; padding:0; justify-content:center; }
+    .btn svg { width:15px; height:15px; }
+    .btn-full { width:100%; justify-content:center; }
+
+    /* MODAL */
+    .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.5); z-index:300; display:none; align-items:center; justify-content:center; padding:20px; }
+    .modal-bg.show { display:flex; }
+    .modal { background:var(--white); border-radius:20px; width:100%; max-width:520px; max-height:90vh; overflow-y:auto; box-shadow:0 24px 64px rgba(0,0,0,.2); }
+    .modal-header { padding:24px 28px 0; display:flex; align-items:center; justify-content:space-between; position:sticky; top:0; background:var(--white); }
+    .modal-title { font-size:1.1rem; font-weight:700; }
+    .modal-body { padding:20px 28px 28px; }
+    .btn-close-modal { width:32px; height:32px; border-radius:50%; border:1px solid var(--border); background:none; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+    .alert { padding:12px 16px; border-radius:10px; font-size:.85rem; font-weight:500; margin-bottom:16px; }
+    .alert-error { background:var(--red-light); color:var(--red); }
+    .alert-success { background:var(--green-light); color:var(--green); }
+
+    /* POS */
+    .pos-layout { display:grid; grid-template-columns:1fr 340px; gap:20px; align-items:start; }
+    .pos-products { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:12px; }
+    .pos-product { background:var(--card); border-radius:12px; border:1px solid var(--border); padding:14px; cursor:pointer; transition:all .2s; text-align:center; }
+    .pos-product:hover { border-color:var(--blue); box-shadow:0 0 0 3px var(--blue-light); }
+    .pos-product-img { width:100%; height:80px; object-fit:cover; border-radius:8px; margin-bottom:8px; background:var(--bg); display:flex; align-items:center; justify-content:center; overflow:hidden; }
+    .pos-product-img img { width:100%; height:100%; object-fit:cover; border-radius:8px; }
+    .pos-product-name { font-size:.875rem; font-weight:600; margin-bottom:4px; }
+    .pos-product-price { font-size:1rem; font-weight:800; color:var(--blue); }
+    .pos-product-stock { font-size:.72rem; color:var(--muted); margin-top:2px; }
+    .pos-cart { background:var(--card); border-radius:var(--radius); border:1px solid var(--border); box-shadow:var(--shadow); display:flex; flex-direction:column; position:sticky; top:80px; }
+    .pos-cart-head { padding:16px 20px; border-bottom:1px solid var(--border); font-weight:700; }
+    .pos-cart-body { padding:12px 20px; min-height:200px; max-height:320px; overflow-y:auto; }
+    .pos-cart-item { display:flex; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--border); }
+    .pos-cart-item-name { flex:1; font-size:.85rem; font-weight:600; }
+    .pos-cart-item-price { font-size:.85rem; color:var(--muted); }
+    .pos-cart-foot { padding:16px 20px; border-top:1px solid var(--border); }
+    .pos-total-row { display:flex; justify-content:space-between; font-weight:800; font-size:1.05rem; margin-bottom:14px; }
+    .qty-btn { width:26px; height:26px; border:1px solid var(--border); border-radius:6px; background:none; cursor:pointer; font-size:1rem; display:flex; align-items:center; justify-content:center; font-weight:700; }
+
+    /* TABS */
+    .tabs { display:flex; gap:0; background:var(--bg); border-radius:12px; padding:4px; margin-bottom:20px; }
+    .tab-btn { flex:1; padding:9px; border-radius:9px; border:none; background:none; font-size:.85rem; font-weight:600; cursor:pointer; color:var(--muted); transition:all .2s; font-family:inherit; }
+    .tab-btn.active { background:var(--white); color:var(--text); box-shadow:0 1px 4px rgba(0,0,0,.1); }
+
+    /* EMPTY STATE */
+    .empty-state { text-align:center; padding:40px 24px; color:var(--muted); }
+    .empty-state svg { width:48px; height:48px; color:var(--border); margin:0 auto 12px; display:block; }
+    .empty-state h3 { font-size:.95rem; font-weight:700; color:var(--text); margin-bottom:6px; }
+
+    /* SEARCH */
+    .search-wrap { position:relative; }
+    .search-wrap svg { position:absolute; left:12px; top:50%; transform:translateY(-50%); width:16px; height:16px; color:var(--muted); }
+    .search-input { padding:9px 14px 9px 36px; border:1.5px solid var(--border); border-radius:10px; font-size:.875rem; outline:none; width:260px; transition:border-color .2s; background:var(--bg); }
+    .search-input:focus { border-color:var(--blue); background:#fff; }
+
+    ::-webkit-scrollbar { width:6px; } ::-webkit-scrollbar-track { background:transparent; } ::-webkit-scrollbar-thumb { background:var(--border); border-radius:3px; }
+  </style>
+</head>
+<body>
+<div class="layout">
+
+  <!-- SIDEBAR -->
+  <aside class="sidebar">
+    <div class="sidebar-top">
+      <div class="logo">Vet<span>Care</span></div>
+      <span class="role-badge">Recepción</span>
+    </div>
+    <div class="sidebar-user">
+      <div class="avatar">{initials}</div>
+      <div>
+        <div class="user-name">{profile.full_name ?? 'Recepcionista'}</div>
+        <div class="user-email">{profile.email}</div>
+      </div>
+    </div>
+    <nav>
+      <div class="nav-section">Principal</div>
+      <button class="nav-item active" data-section="agenda">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        Agenda
+        {pendingCount > 0 && <span class="nav-badge">{pendingCount}</span>}
+      </button>
+      <button class="nav-item" data-section="citas">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>
+        Clientes
+      </button>
+      <button class="nav-item" data-section="caja">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg>
+        Caja Registradora
+      </button>
+      <div class="nav-section">Cuenta</div>
+      <a class="nav-item" href="/api/auth/logout">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        Cerrar sesión
+      </a>
+    </nav>
+  </aside>
+
+  <!-- MAIN -->
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-title" id="topbar-title">Agenda del día</div>
+      <div style="display:flex;align-items:center;gap:12px">
+        <span class="topbar-date" id="today-label"></span>
+        <button class="btn btn-primary btn-sm" onclick="openModal('modal-cita')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          Nueva cita
+        </button>
+      </div>
+    </header>
+    <div class="content">
+
+      <!-- ══ AGENDA ══ -->
+      <section class="section active" id="section-agenda">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--blue-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            </div>
+            <div><div class="stat-value">{todayAppts.length}</div><div class="stat-label">Citas hoy</div></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--amber-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            </div>
+            <div><div class="stat-value">{pendingCount}</div><div class="stat-label">Pendientes</div></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--green-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+            </div>
+            <div><div class="stat-value">{confirmedCount}</div><div class="stat-label">Confirmadas</div></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--purple-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--purple)" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+            </div>
+            <div><div class="stat-value">{clients?.length ?? 0}</div><div class="stat-label">Clientes</div></div>
+          </div>
+        </div>
+
+        <!-- TABS: hoy / calendario / todo -->
+        <div class="tabs" style="max-width:520px">
+          <button class="tab-btn active" data-agenda="today">Hoy</button>
+          <button class="tab-btn" data-agenda="calendar">Calendario</button>
+          <button class="tab-btn" data-agenda="all">Todas las citas</button>
+        </div>
+
+        <div id="agenda-today">
+          {todayAppts.length === 0 ? (
+            <div class="empty-state card card-body" style="padding:48px">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <h3>Sin citas programadas para hoy</h3>
+              <button class="btn btn-primary" style="margin-top:12px" onclick="openModal('modal-cita')">Agendar ahora</button>
+            </div>
+          ) : (
+            <div class="agenda-list">
+              {todayAppts.map(a => {
+                const d = new Date(a.appointment_date);
+                return (
+                  <div class="agenda-item">
+                    <div class="agenda-time">{d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}</div>
+                    <div style="width:44px;height:44px;border-radius:12px;overflow:hidden;background:var(--blue-light);display:flex;align-items:center;justify-content:center;flex-shrink:0">
+                      {a.pets?.photo_url
+                        ? <img src={a.pets.photo_url} alt={a.pets.name} style="width:100%;height:100%;object-fit:cover"/>
+                        : <svg viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="1.5" style="width:22px;height:22px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>
+                      }
+                    </div>
+                    <div>
+                      <div class="agenda-info-name">{a.profiles?.full_name ?? 'Cliente'} — {a.pets?.name} ({a.pets?.species})</div>
+                      <div class="agenda-info-sub">{a.reason}</div>
+                    </div>
+                    <div class="agenda-actions">
+                      <span class={`badge badge-${a.status === 'confirmada' ? 'confirmed' : a.status === 'cancelada' ? 'cancelled' : 'pending'}`}>{a.status}</span>
+                      {a.status === 'pendiente' && (
+                        <button class="btn btn-success btn-sm" onclick={`confirmAppt('${a.id}')`}>Confirmar</button>
+                      )}
+                      <button class="btn btn-secondary btn-sm btn-icon" onclick={`openEditAppt('${a.id}','${a.status}')`}>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <!-- CALENDARIO RECEP -->
+        <div id="agenda-calendar" style="display:none">
+          <div class="r-cal-wrap">
+            <div class="r-cal-header">
+              <span class="r-cal-month" id="r-cal-label"></span>
+              <div style="display:flex;align-items:center;gap:12px">
+                <span id="r-cal-stat" style="font-size:.8rem;color:var(--muted)"></span>
+                <div class="r-cal-nav">
+                  <button class="r-cal-nav-btn" onclick="rCalPrev()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
+                  <button class="r-cal-nav-btn" onclick="rCalNext()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="r-cal-grid" id="r-cal-grid"></div>
+          </div>
+        </div>
+
+        <div id="agenda-all" style="display:none">
+          <div class="card" style="overflow:hidden">
+            <div class="card-header" style="padding:16px 20px">
+              <span class="card-title">Todas las citas</span>
+              <div class="search-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input class="search-input" placeholder="Buscar cliente o mascota..." id="appt-search" oninput="filterAppts(this.value)"/>
+              </div>
+            </div>
+            <table class="data-table" id="appts-table">
+              <thead><tr><th>Fecha / Hora</th><th>Cliente</th><th>Mascota</th><th>Motivo</th><th>Estado</th><th>Acciones</th></tr></thead>
+              <tbody>
+                {appointments?.map(a => {
+                  const d = new Date(a.appointment_date);
+                  return (
+                    <tr data-search={`${a.profiles?.full_name??''} ${a.pets?.name??''} ${a.reason??''}`}>
+                      <td><div style="font-weight:600">{d.toLocaleDateString('es',{day:'2-digit',month:'short',year:'numeric'})}</div><div style="font-size:.75rem;color:var(--muted)">{d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}</div></td>
+                      <td>{a.profiles?.full_name ?? '—'}</td>
+                      <td>{a.pets?.name ?? '—'} <span style="color:var(--muted);font-size:.78rem">{a.pets?.species}</span></td>
+                      <td style="max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{a.reason}</td>
+                      <td><span class={`badge badge-${a.status === 'confirmada' ? 'confirmed' : a.status === 'cancelada' ? 'cancelled' : a.status === 'completada' ? 'completed' : 'pending'}`}>{a.status}</span></td>
+                      <td>
+                        <div style="display:flex;gap:4px">
+                          {a.status === 'pendiente' && <button class="btn btn-success btn-sm" onclick={`confirmAppt('${a.id}')`}>Confirmar</button>}
+                          {(a.status === 'pendiente'||a.status==='confirmada') && <button class="btn btn-secondary btn-sm" onclick={`cancelApptR('${a.id}')`}>Cancelar</button>}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ══ CLIENTES ══ -->
+      <section class="section" id="section-citas">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
+          <h2 style="font-size:1.2rem;font-weight:800">Clientes registrados</h2>
+          <div class="search-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input class="search-input" placeholder="Buscar cliente..." id="client-search" oninput="filterClients(this.value)"/>
+          </div>
+        </div>
+        <div class="card" style="overflow:hidden">
+          <table class="data-table" id="clients-table">
+            <thead><tr><th>Cliente</th><th>Email</th><th>Teléfono</th><th>Registrado</th><th>Mascotas</th><th>Acciones</th></tr></thead>
+            <tbody>
+              {clients?.map(c => {
+                const petCount = pets?.filter(p => p.owner_id === c.id).length ?? 0;
+                const av = (c.full_name ?? c.email).slice(0,2).toUpperCase();
+                return (
+                  <tr data-search={`${c.full_name??''} ${c.email??''}`}>
+                    <td>
+                      <div style="display:flex;align-items:center;gap:10px">
+                        <div class="tbl-avatar">{av}</div>
+                        <div>
+                          <div style="font-weight:600">{c.full_name ?? '—'}</div>
+                        </div>
+                      </div>
+                    </td>
+                    <td style="color:var(--muted)">{c.email}</td>
+                    <td>{c.phone ?? '—'}</td>
+                    <td style="color:var(--muted)">{new Date(c.created_at).toLocaleDateString('es')}</td>
+                    <td><span style="background:var(--blue-light);color:var(--blue);padding:3px 10px;border-radius:20px;font-size:.75rem;font-weight:700">{petCount} mascota{petCount!==1?'s':''}</span></td>
+                    <td>
+                      <button class="btn btn-secondary btn-sm" onclick={`viewClientAppts('${c.id}','${c.full_name??c.email}')`}>Ver citas</button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ══ CAJA REGISTRADORA ══ -->
+      <section class="section" id="section-caja">
+        <div style="margin-bottom:20px">
+          <h2 style="font-size:1.2rem;font-weight:800">Caja Registradora</h2>
+          <p style="color:var(--muted);font-size:.875rem;margin-top:4px">Selecciona productos y procesa la venta</p>
+        </div>
+        <div class="pos-layout">
+          <!-- PRODUCTS -->
+          <div>
+            <div class="search-wrap" style="margin-bottom:16px">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input class="search-input" style="width:100%" placeholder="Buscar producto..." id="pos-search" oninput="filterPosProducts(this.value)"/>
+            </div>
+            <div class="pos-products" id="pos-products">
+              {products?.map(p => (
+                <div class="pos-product" data-name={p.name.toLowerCase()} onclick={`posAddItem('${p.id}','${p.name}',${p.price},${p.stock})`}>
+                  <div class="pos-product-img">
+                    {p.image_url
+                      ? <img src={p.image_url} alt={p.name}/>
+                      : <svg viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.5" style="width:28px;height:28px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                    }
+                  </div>
+                  <div class="pos-product-name">{p.name}</div>
+                  <div class="pos-product-price">${p.price.toLocaleString('es-CL')}</div>
+                  <div class="pos-product-stock">Stock: {p.stock}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <!-- POS CART -->
+          <div class="pos-cart">
+            <div class="pos-cart-head">
+              <div style="display:flex;align-items:center;justify-content:space-between">
+                <span>Venta actual</span>
+                <button class="btn btn-secondary btn-sm" onclick="posClear()">Limpiar</button>
+              </div>
+            </div>
+            <div class="pos-cart-body" id="pos-cart-body">
+              <div class="empty-state" style="padding:24px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="width:36px;height:36px;margin:0 auto 8px"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg><p style="font-size:.8rem">Sin productos</p></div>
+            </div>
+            <div class="pos-cart-foot">
+              <div class="pos-total-row"><span>Total</span><span id="pos-total">$0</span></div>
+              <div class="form-row">
+                <label class="form-label">Método de pago</label>
+                <select class="form-select" id="pos-payment">
+                  <option value="efectivo">Efectivo</option>
+                  <option value="tarjeta">Tarjeta</option>
+                  <option value="transferencia">Transferencia</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label class="form-label">Cliente (opcional)</label>
+                <select class="form-select" id="pos-client">
+                  <option value="">Sin cliente</option>
+                  {clients?.map(c => <option value={c.id}>{c.full_name ?? c.email}</option>)}
+                </select>
+              </div>
+              <button class="btn btn-success btn-full" onclick="processSale()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                Procesar venta
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<!-- MODAL NUEVA CITA -->
+<div class="modal-bg" id="modal-cita">
+  <div class="modal">
+    <div class="modal-header">
+      <span class="modal-title">Agendar cita</span>
+      <button class="btn-close-modal" onclick="closeModal('modal-cita')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="alert alert-error" id="cita-error" style="display:none"></div>
+
+      <!-- TYPE TOGGLE -->
+      <div style="display:flex;gap:8px;margin-bottom:20px;background:var(--bg);border-radius:10px;padding:4px">
+        <button type="button" id="toggle-registered" onclick="setCitaType('registered')" style="flex:1;padding:7px;border-radius:8px;border:none;font-size:.82rem;font-weight:700;background:var(--blue);color:#fff;cursor:pointer;transition:all .2s">Cliente registrado</button>
+        <button type="button" id="toggle-walkin" onclick="setCitaType('walkin')" style="flex:1;padding:7px;border-radius:8px;border:none;font-size:.82rem;font-weight:700;background:none;color:var(--muted);cursor:pointer;transition:all .2s">Visita presencial</button>
+      </div>
+
+      <form id="form-cita">
+        <input type="hidden" name="cita_type" id="cita-type-val" value="registered"/>
+
+        <!-- REGISTERED FIELDS -->
+        <div id="fields-registered">
+          <div class="form-row">
+            <label class="form-label">Cliente</label>
+            <select class="form-select" name="client_id" id="cita-client" onchange="loadClientPets(this.value)">
+              <option value="">Selecciona un cliente</option>
+              {clients?.map(c => <option value={c.id}>{c.full_name ?? c.email}</option>)}
+            </select>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Mascota</label>
+            <select class="form-select" name="pet_id" id="cita-pet">
+              <option value="">Primero selecciona un cliente</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- WALK-IN FIELDS -->
+        <div id="fields-walkin" style="display:none">
+          <div class="form-row">
+            <label class="form-label">Nombre del paciente / dueño</label>
+            <input class="form-input" name="walkin_name" id="walkin-name" placeholder="Ej: Juan Pérez"/>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Especie / mascota (opcional)</label>
+            <input class="form-input" name="walkin_pet" placeholder="Ej: Perro, Gato..."/>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-label">Motivo</label>
+          <input class="form-input" name="reason" placeholder="Ej: Consulta general, vacuna..." required/>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label">Fecha</label>
+            <input class="form-input" type="date" name="date" required/>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Hora</label>
+            <input class="form-input" type="time" name="time" required/>
+          </div>
+        </div>
+        <div class="form-row">
+          <label class="form-label">Notas (opcional)</label>
+          <textarea class="form-textarea" name="notes" placeholder="Observaciones..."></textarea>
+        </div>
+        <div style="display:flex;gap:10px;justify-content:flex-end">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-cita')">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Agendar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL CITAS DE CLIENTE -->
+<div class="modal-bg" id="modal-client-appts">
+  <div class="modal" style="max-width:600px">
+    <div class="modal-header">
+      <span class="modal-title" id="client-appts-title">Citas del cliente</span>
+      <button class="btn-close-modal" onclick="closeModal('modal-client-appts')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="modal-body" id="client-appts-body"></div>
+  </div>
+</div>
+
+<!-- MODAL COBRO CONSULTA -->
+<div class="modal-bg" id="modal-cobro">
+  <div class="modal" style="max-width:420px">
+    <div class="modal-header">
+      <span class="modal-title">Confirmar y cobrar consulta</span>
+      <button class="btn-close-modal" onclick="closeModal('modal-cobro')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="cobro-appt-id"/>
+      <input type="hidden" id="cobro-client-id"/>
+      <div style="background:var(--green-light);border-radius:10px;padding:12px 16px;margin-bottom:16px">
+        <div id="cobro-appt-info" style="font-size:.875rem;font-weight:600;color:var(--green)"></div>
+      </div>
+      <div class="form-row">
+        <label class="form-label">Monto de consulta ($)</label>
+        <input class="form-input" type="number" id="cobro-fee" min="0" step="100" placeholder="Ej: 25000"/>
+      </div>
+      <div class="form-row">
+        <label class="form-label">Método de pago</label>
+        <select class="form-select" id="cobro-payment">
+          <option value="efectivo">Efectivo</option>
+          <option value="tarjeta">Tarjeta</option>
+          <option value="transferencia">Transferencia</option>
+        </select>
+      </div>
+      <div class="alert alert-error" id="cobro-error" style="display:none"></div>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:4px">
+        <button class="btn btn-secondary" onclick="closeModal('modal-cobro')">Cancelar</button>
+        <button class="btn btn-success" onclick="processCobro()" id="btn-cobro">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+          Confirmar y cobrar
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="__recep_data" style="display:none" set:text={JSON.stringify({ pets: pets ?? [], appointments: appointments ?? [], clients: clients ?? [] })}></div>
+
+<script>
+  // Pets data for dynamic select
+  const __d = JSON.parse(document.getElementById('__recep_data')!.textContent!);
+  const allPets: any[] = __d.pets;
+  const allAppts: any[] = __d.appointments;
+  const allClients: any[] = __d.clients;
+
+  // ── NAV ───────────────────────────────────────
+  const titles: Record<string,string> = { agenda:'Agenda del día', citas:'Clientes', caja:'Caja Registradora' };
+  function switchSection(id: string) {
+    document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+    const s = document.getElementById(`section-${id}`);
+    if (s) s.classList.add('active');
+    const nb = document.querySelector(`[data-section="${id}"]`) as HTMLElement|null;
+    if (nb) nb.classList.add('active');
+    const t = document.getElementById('topbar-title');
+    if (t) t.textContent = titles[id] ?? id;
+  }
+  document.querySelectorAll('[data-section]').forEach(b => {
+    b.addEventListener('click', () => switchSection((b as HTMLElement).dataset.section!));
+  });
+
+  // Today date
+  document.getElementById('today-label')!.textContent = new Date().toLocaleDateString('es',{weekday:'long',day:'numeric',month:'long'});
+
+  // ── AGENDA TABS ───────────────────────────────
+  document.querySelectorAll('[data-agenda]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-agenda]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const v = (btn as HTMLElement).dataset.agenda;
+      const today    = document.getElementById('agenda-today')!;
+      const calendar = document.getElementById('agenda-calendar')!;
+      const all      = document.getElementById('agenda-all')!;
+      today.style.display    = v === 'today'    ? '' : 'none';
+      calendar.style.display = v === 'calendar' ? '' : 'none';
+      all.style.display      = v === 'all'      ? '' : 'none';
+      if (v === 'calendar') rRenderCalendar();
+    });
+  });
+
+  // ── RECEP CALENDAR ───────────────────────────
+  let rCalYear  = new Date().getFullYear();
+  let rCalMonth = new Date().getMonth();
+  type RCalAppt = { id: string; appointment_date: string; reason: string; status: string; pets: { name: string; photo_url?: string; species?: string } | null; profiles: { full_name?: string } | null };
+  const rAppts: RCalAppt[] = __d.appointments;
+
+  const R_CHIP_COLORS: [string,string][] = [
+    ['#dbeafe','#1d4ed8'],['#ede9fe','#6d28d9'],['#d1fae5','#065f46'],['#fce7f3','#9d174d'],
+    ['#fef3c7','#92400e'],['#cffafe','#0e7490'],['#fae8ff','#7e22ce'],['#dcfce7','#166534'],
+  ];
+  function rChipColor(name: string): [string,string] {
+    let h = 0; for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) & 0xffff;
+    return R_CHIP_COLORS[h % R_CHIP_COLORS.length];
+  }
+
+  function rRenderCalendar() {
+    const label  = document.getElementById('r-cal-label')!;
+    const statEl = document.getElementById('r-cal-stat')!;
+    const grid   = document.getElementById('r-cal-grid')!;
+    const months = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+    label.textContent = `${months[rCalMonth]} ${rCalYear}`;
+    const days = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
+    const firstDay    = new Date(rCalYear, rCalMonth, 1).getDay();
+    const daysInMonth = new Date(rCalYear, rCalMonth+1, 0).getDate();
+    const today   = new Date();
+    const monthStr = `${rCalYear}-${String(rCalMonth+1).padStart(2,'0')}`;
+    const monthCount = rAppts.filter(a => a.appointment_date?.startsWith(monthStr) && a.status !== 'cancelada').length;
+    statEl.textContent = monthCount > 0 ? `${monthCount} cita${monthCount>1?'s':''} este mes` : '';
+    let html = days.map(d => `<div class="r-cal-dow">${d}</div>`).join('');
+    for (let i = 0; i < firstDay; i++) html += `<div class="r-cal-day other-month"><div class="r-cal-dn"></div></div>`;
+    for (let d = 1; d <= daysInMonth; d++) {
+      const isToday = d === today.getDate() && rCalMonth === today.getMonth() && rCalYear === today.getFullYear();
+      const dateStr = `${rCalYear}-${String(rCalMonth+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+      const dayAppts = rAppts.filter(a => a.appointment_date?.startsWith(dateStr));
+      const MAX_VISIBLE = 3;
+      const visible  = dayAppts.slice(0, MAX_VISIBLE);
+      const overflow = dayAppts.length - MAX_VISIBLE;
+      let chips = '';
+      for (const a of visible) {
+        const time   = a.appointment_date ? new Date(a.appointment_date).toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'}) : '';
+        const label2 = a.pets?.name || a.reason || 'Cita';
+        const client = a.profiles?.full_name || '';
+        const [bg, fg] = a.status === 'cancelada' ? ['#f3f4f6','#9ca3af'] : rChipColor(label2);
+        const avatarHtml = a.pets?.photo_url
+          ? `<img src="${a.pets.photo_url}" width="14" height="14" class="r-cal-chip-avatar" style="width:14px;height:14px;min-width:14px;max-width:14px;background:${bg}"/>`
+          : `<div class="r-cal-chip-avatar-svg" style="width:14px;height:14px;min-width:14px;background:${fg}22"><svg viewBox="0 0 24 24" fill="none" stroke="${fg}" stroke-width="2.5" style="width:8px;height:8px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg></div>`;
+        const tooltip = [a.reason, label2, client, time].filter(Boolean).join(' · ');
+        chips += `<div class="r-cal-chip status-${a.status}" style="background:${bg}" title="${tooltip}">${avatarHtml}<span class="r-cal-chip-text" style="color:${fg}">${time} ${label2}${client?' · '+client:''}</span></div>`;
+      }
+      if (overflow > 0) chips += `<div class="r-cal-more">+${overflow} más</div>`;
+      html += `<div class="r-cal-day${isToday?' today':''}"><div class="r-cal-dn">${d}</div>${chips}</div>`;
+    }
+    grid.innerHTML = html;
+  }
+  function rCalPrev() { rCalMonth--; if (rCalMonth < 0) { rCalMonth=11; rCalYear--; } rRenderCalendar(); }
+  function rCalNext() { rCalMonth++; if (rCalMonth > 11) { rCalMonth=0; rCalYear++; } rRenderCalendar(); }
+
+  // ── SEARCH ────────────────────────────────────
+  function filterAppts(q: string) {
+    const r = q.toLowerCase();
+    document.querySelectorAll('#appts-table tbody tr').forEach((tr: Element) => {
+      (tr as HTMLElement).style.display = (tr as HTMLElement).dataset.search?.toLowerCase().includes(r) ? '' : 'none';
+    });
+  }
+  function filterClients(q: string) {
+    const r = q.toLowerCase();
+    document.querySelectorAll('#clients-table tbody tr').forEach((tr: Element) => {
+      (tr as HTMLElement).style.display = (tr as HTMLElement).dataset.search?.toLowerCase().includes(r) ? '' : 'none';
+    });
+  }
+  function filterPosProducts(q: string) {
+    const r = q.toLowerCase();
+    document.querySelectorAll('#pos-products .pos-product').forEach((el: Element) => {
+      (el as HTMLElement).style.display = (el as HTMLElement).dataset.name?.includes(r) ? '' : 'none';
+    });
+  }
+
+  // ── MODALS ────────────────────────────────────
+  function openModal(id: string) {
+    document.getElementById(id)!.classList.add('show');
+    // Reset cita modal to registered mode each time it opens
+    if (id === 'modal-cita') setCitaType('registered');
+  }
+  function closeModal(id: string) { document.getElementById(id)!.classList.remove('show'); }
+
+  // ── CITA TYPE TOGGLE ─────────────────────────
+  function setCitaType(type: 'registered' | 'walkin') {
+    const typeVal = document.getElementById('cita-type-val') as HTMLInputElement;
+    const regFields  = document.getElementById('fields-registered')!;
+    const walkFields = document.getElementById('fields-walkin')!;
+    const btnReg  = document.getElementById('toggle-registered') as HTMLButtonElement;
+    const btnWalk = document.getElementById('toggle-walkin') as HTMLButtonElement;
+    typeVal.value = type;
+    if (type === 'registered') {
+      regFields.style.display  = ''; walkFields.style.display = 'none';
+      btnReg.style.background  = 'var(--blue)';  btnReg.style.color  = '#fff';
+      btnWalk.style.background = 'none'; btnWalk.style.color = 'var(--muted)';
+    } else {
+      regFields.style.display  = 'none'; walkFields.style.display = '';
+      btnWalk.style.background = 'var(--blue)'; btnWalk.style.color = '#fff';
+      btnReg.style.background  = 'none'; btnReg.style.color = 'var(--muted)';
+    }
+  }
+
+  // ── LOAD PETS ON CLIENT SELECT ─────────────────
+  function loadClientPets(clientId: string) {
+    const sel = document.getElementById('cita-pet') as HTMLSelectElement;
+    const clientPets = allPets.filter((p: any) => p.owner_id === clientId);
+    sel.innerHTML = clientPets.length
+      ? `<option value="">Selecciona mascota</option>` + clientPets.map((p: any) => `<option value="${p.id}">${p.name} (${p.species})</option>`).join('')
+      : `<option value="">Este cliente no tiene mascotas</option>`;
+  }
+
+  // ── NUEVA CITA ────────────────────────────────
+  (document.getElementById('form-cita') as HTMLFormElement).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const errEl = document.getElementById('cita-error') as HTMLElement;
+    const type = (document.getElementById('cita-type-val') as HTMLInputElement).value;
+    const isWalkin = type === 'walkin';
+    const walkinName = (fd.get('walkin_name') as string || '').trim();
+    const walkinPet  = (fd.get('walkin_pet')  as string || '').trim();
+    // Build notes with walk-in info prepended
+    const baseNotes = (fd.get('notes') as string || '').trim();
+    const walkinNote = isWalkin
+      ? `Presencial: ${walkinName}${walkinPet ? ` (${walkinPet})` : ''}${baseNotes ? '\n' + baseNotes : ''}`
+      : baseNotes;
+    const body = {
+      pet_id:    isWalkin ? null : (fd.get('pet_id')    || null),
+      client_id: isWalkin ? null : (fd.get('client_id') || null),
+      reason: fd.get('reason'),
+      appointment_date: `${fd.get('date')}T${fd.get('time')}:00`,
+      notes: walkinNote || null,
+      receptionist_id: null,
+    };
+    const res = await fetch('/api/appointments/create', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const json = await res.json();
+    if (res.ok) { closeModal('modal-cita'); location.reload(); }
+    else { errEl.textContent = json.error ?? 'Error'; errEl.style.display=''; }
+  });
+
+  // ── CONFIRM / CANCEL APPT ─────────────────────
+  function confirmAppt(id: string) {
+    const appt = allAppts.find((a: any) => a.id === id);
+    const apptEl = document.getElementById('cobro-appt-info')!;
+    if (appt) {
+      const d = new Date(appt.appointment_date);
+      const clientName = appt.profiles?.full_name ?? 'Cliente';
+      const petName = appt.pets?.name ?? '';
+      apptEl.textContent = `${clientName} — ${petName} · ${d.toLocaleDateString('es',{day:'2-digit',month:'short'})} ${d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}`;
+      (document.getElementById('cobro-client-id') as HTMLInputElement).value = appt.client_id ?? '';
+    }
+    (document.getElementById('cobro-appt-id') as HTMLInputElement).value = id;
+    (document.getElementById('cobro-error') as HTMLElement).style.display = 'none';
+    (document.getElementById('cobro-fee') as HTMLInputElement).value = '';
+    openModal('modal-cobro');
+  }
+
+  async function processCobro() {
+    const id = (document.getElementById('cobro-appt-id') as HTMLInputElement).value;
+    const fee = (document.getElementById('cobro-fee') as HTMLInputElement).value;
+    const payment = (document.getElementById('cobro-payment') as HTMLSelectElement).value;
+    const clientId = (document.getElementById('cobro-client-id') as HTMLInputElement).value;
+    const errEl = document.getElementById('cobro-error') as HTMLElement;
+    const btn = document.getElementById('btn-cobro') as HTMLButtonElement;
+    btn.textContent = 'Procesando...'; btn.disabled = true;
+    const res = await fetch('/api/appointments/confirm-charge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, fee: fee ? Number(fee) : 0, payment_method: payment, client_id: clientId || null }),
+    });
+    const json = await res.json();
+    btn.textContent = 'Confirmar y cobrar'; btn.disabled = false;
+    if (res.ok) { closeModal('modal-cobro'); location.reload(); }
+    else { errEl.textContent = json.error ?? 'Error'; errEl.style.display = ''; }
+  }
+
+  async function cancelApptR(id: string) {
+    if (!confirm('¿Cancelar esta cita?')) return;
+    await fetch('/api/appointments/update', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ id, status:'cancelada' }) });
+    location.reload();
+  }
+  function openEditAppt(id: string, status: string) { alert(`ID: ${id}\nEstado actual: ${status}`); }
+
+  // ── VIEW CLIENT APPOINTMENTS ──────────────────
+  function viewClientAppts(clientId: string, name: string) {
+    document.getElementById('client-appts-title')!.textContent = `Citas de ${name}`;
+    const clientAppts = allAppts.filter((a: any) => a.client_id === clientId);
+    const body = document.getElementById('client-appts-body')!;
+    if (!clientAppts.length) { body.innerHTML = '<div class="empty-state" style="padding:32px"><p>Sin citas registradas</p></div>'; }
+    else {
+      body.innerHTML = clientAppts.map((a: any) => {
+        const d = new Date(a.appointment_date);
+        const cls = a.status==='confirmada'?'confirmed':a.status==='cancelada'?'cancelled':a.status==='completada'?'completed':'pending';
+        return `<div style="padding:12px 0;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:12px">
+          <div style="min-width:80px;font-size:.85rem;font-weight:700;color:var(--blue)">${d.toLocaleDateString('es',{day:'2-digit',month:'short'})}<br><span style="font-weight:400;color:var(--muted)">${d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}</span></div>
+          <div style="flex:1"><div style="font-weight:600;font-size:.875rem">${a.reason}</div><div style="font-size:.75rem;color:var(--muted)">${a.pets?.name ?? ''}</div></div>
+          <span class="badge badge-${cls}">${a.status}</span>
+        </div>`;
+      }).join('');
+    }
+    openModal('modal-client-appts');
+  }
+
+  // ── POS ───────────────────────────────────────
+  type PosItem = { id:string; name:string; price:number; qty:number; };
+  let posCart: PosItem[] = [];
+
+  function posAddItem(id: string, name: string, price: number, stock: number) {
+    if (stock <= 0) { alert('Sin stock disponible'); return; }
+    const ex = posCart.find(i => i.id===id);
+    if (ex) ex.qty++;
+    else posCart.push({ id, name, price, qty:1 });
+    renderPosCart();
+  }
+  function posUpdateQty(id: string, delta: number) {
+    const item = posCart.find(i => i.id===id);
+    if (!item) return;
+    item.qty += delta;
+    if (item.qty <= 0) posCart = posCart.filter(i => i.id!==id);
+    renderPosCart();
+  }
+  function posClear() { if (!posCart.length || confirm('¿Limpiar la venta?')) { posCart = []; renderPosCart(); } }
+
+  function renderPosCart() {
+    const body = document.getElementById('pos-cart-body')!;
+    const total = document.getElementById('pos-total')!;
+    if (!posCart.length) {
+      body.innerHTML = `<div class="empty-state" style="padding:24px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="width:36px;height:36px;margin:0 auto 8px"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg><p style="font-size:.8rem">Sin productos</p></div>`;
+      total.textContent = '$0'; return;
+    }
+    body.innerHTML = posCart.map(i => `
+      <div class="pos-cart-item">
+        <div style="flex:1"><div class="pos-cart-item-name">${i.name}</div><div class="pos-cart-item-price">$${(i.price*i.qty).toLocaleString('es-CL')}</div></div>
+        <div style="display:flex;align-items:center;gap:4px">
+          <button class="qty-btn" onclick="posUpdateQty('${i.id}',-1)">−</button>
+          <span style="min-width:20px;text-align:center;font-size:.85rem;font-weight:600">${i.qty}</span>
+          <button class="qty-btn" onclick="posUpdateQty('${i.id}',1)">+</button>
+        </div>
+      </div>`).join('');
+    const t = posCart.reduce((s,i) => s+i.price*i.qty, 0);
+    total.textContent = `$${t.toLocaleString('es-CL')}`;
+  }
+
+  async function processSale() {
+    if (!posCart.length) { alert('Agrega productos a la venta'); return; }
+    const payment = (document.getElementById('pos-payment') as HTMLSelectElement).value;
+    const clientId = (document.getElementById('pos-client') as HTMLSelectElement).value;
+    const res = await fetch('/api/sales/create', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ items: posCart, payment_method: payment, client_id: clientId || null })
+    });
+    if (res.ok) { posCart = []; renderPosCart(); alert('Venta registrada exitosamente'); }
+    else alert('Error al registrar la venta');
+  }
+
+  // Expose
+  const g = window as any;
+  g.switchSection=switchSection; g.openModal=openModal; g.closeModal=closeModal;
+  g.confirmAppt=confirmAppt; g.cancelApptR=cancelApptR; g.openEditAppt=openEditAppt;
+  g.viewClientAppts=viewClientAppts; g.filterAppts=filterAppts; g.filterClients=filterClients;
+  g.filterPosProducts=filterPosProducts; g.posAddItem=posAddItem; g.posUpdateQty=posUpdateQty;
+  g.posClear=posClear; g.processSale=processSale; g.loadClientPets=loadClientPets; g.processCobro=processCobro;
+  g.setCitaType=setCitaType; g.rCalPrev=rCalPrev; g.rCalNext=rCalNext;
+</script>
+</body>
+</html>

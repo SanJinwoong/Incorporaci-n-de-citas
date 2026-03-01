@@ -1,0 +1,1053 @@
+---
+import { createSupabaseServerClient, createSupabaseAdminClient } from '../../lib/supabase';
+
+const supabase = createSupabaseServerClient(Astro.request, Astro.cookies);
+const { data: { user } } = await supabase.auth.getUser();
+if (!user) return Astro.redirect('/?login=true');
+
+const admin = createSupabaseAdminClient();
+
+const { data: profile } = await admin.from('profiles').select('*').eq('id', user.id).single();
+if (!profile || profile.role !== 'cliente') return Astro.redirect('/');
+
+const [
+  { data: pets },
+  { data: appointments },
+  { data: products },
+  { data: cartItems },
+] = await Promise.all([
+  admin.from('pets').select('*').eq('owner_id', user.id).order('created_at', { ascending: false }),
+  admin.from('appointments').select('*, pets(name, species, photo_url)').eq('client_id', user.id).order('appointment_date', { ascending: true }),
+  admin.from('products').select('*').eq('is_active', true).order('category'),
+  admin.from('cart_items').select('*, products(*)').eq('client_id', user.id),
+]);
+
+const upcomingAppts = appointments?.filter(a => new Date(a.appointment_date) >= new Date() && a.status !== 'cancelada') ?? [];
+const pastAppts     = appointments?.filter(a => new Date(a.appointment_date) < new Date() || a.status === 'cancelada') ?? [];
+const cartCount     = cartItems?.length ?? 0;
+const cartTotal     = cartItems?.reduce((s, i) => s + (i.products?.price ?? 0) * i.quantity, 0) ?? 0;
+
+const initials = (profile.full_name ?? profile.email).slice(0,2).toUpperCase();
+const activeTab = Astro.url.searchParams.get('tab') ?? 'inicio';
+---
+
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Mi Panel — VetCare</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --navy: #0d1b2a; --navy2: #152536;
+      --teal: #0891b2; --teal-light: #e0f7fa;
+      --green: #059669; --green-light: #d1fae5;
+      --amber: #d97706; --amber-light: #fef3c7;
+      --red: #dc2626; --red-light: #fee2e2;
+      --bg: #f8fafc; --white: #fff;
+      --text: #0f172a; --muted: #64748b; --border: #e2e8f0;
+      --card: #fff; --radius: 14px; --shadow: 0 1px 3px rgba(0,0,0,.08), 0 4px 16px rgba(0,0,0,.05);
+    }
+    html,body { min-height:100vh; background:var(--bg); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; color:var(--text); }
+
+    /* LAYOUT */
+    .layout { display:flex; min-height:100vh; }
+
+    /* SIDEBAR */
+    .sidebar { width:240px; background:var(--navy); color:#fff; display:flex; flex-direction:column; position:sticky; top:0; height:100vh; flex-shrink:0; transition:transform .3s; }
+    .sidebar-top { padding:28px 20px 20px; border-bottom:1px solid rgba(255,255,255,.08); }
+    .logo { font-size:1.3rem; font-weight:800; letter-spacing:-.02em; }
+    .logo span { color:var(--teal); }
+    .role-badge { display:inline-block; margin-top:6px; font-size:.65rem; font-weight:700; text-transform:uppercase; letter-spacing:.1em; background:rgba(8,145,178,.25); color:#67e8f9; padding:2px 8px; border-radius:20px; }
+    .sidebar-user { padding:16px 20px; display:flex; align-items:center; gap:12px; border-bottom:1px solid rgba(255,255,255,.08); }
+    .avatar { width:38px; height:38px; border-radius:50%; background:var(--teal); display:flex; align-items:center; justify-content:center; font-size:.8rem; font-weight:700; flex-shrink:0; }
+    .user-name { font-size:.85rem; font-weight:600; }
+    .user-email { font-size:.72rem; opacity:.5; margin-top:1px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:130px; }
+    nav { flex:1; padding:12px 12px; overflow-y:auto; }
+    .nav-section { font-size:.65rem; font-weight:700; text-transform:uppercase; letter-spacing:.1em; opacity:.4; padding:12px 8px 6px; }
+    .nav-item { display:flex; align-items:center; gap:10px; padding:10px 12px; border-radius:10px; font-size:.875rem; font-weight:500; color:rgba(255,255,255,.7); cursor:pointer; transition:background .2s, color .2s; text-decoration:none; border:none; background:none; width:100%; }
+    .nav-item:hover { background:rgba(255,255,255,.07); color:#fff; }
+    .nav-item.active { background:rgba(8,145,178,.2); color:#67e8f9; font-weight:600; }
+    .nav-item svg { width:18px; height:18px; flex-shrink:0; }
+    .nav-badge { margin-left:auto; background:var(--red); color:#fff; font-size:.65rem; font-weight:700; padding:2px 6px; border-radius:20px; }
+    .sidebar-bottom { padding:16px 12px; border-top:1px solid rgba(255,255,255,.08); }
+
+    /* MAIN */
+    .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+    .topbar { background:var(--white); border-bottom:1px solid var(--border); padding:0 32px; height:60px; display:flex; align-items:center; justify-content:space-between; position:sticky; top:0; z-index:10; }
+    .topbar-title { font-size:1rem; font-weight:700; }
+    .topbar-right { display:flex; align-items:center; gap:12px; }
+    .content { padding:28px 32px; flex:1; }
+
+    /* CARDS */
+    .card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); }
+    .card-header { padding:20px 24px 0; display:flex; align-items:center; justify-content:space-between; }
+    .card-title { font-size:.95rem; font-weight:700; }
+    .card-body { padding:20px 24px; }
+
+    /* STAT CARDS */
+    .stats-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:16px; margin-bottom:24px; }
+    .stat-card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); padding:20px; display:flex; align-items:flex-start; gap:14px; }
+    .stat-icon { width:44px; height:44px; border-radius:12px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+    .stat-icon svg { width:22px; height:22px; }
+    .stat-value { font-size:1.6rem; font-weight:800; line-height:1; }
+    .stat-label { font-size:.78rem; color:var(--muted); margin-top:4px; }
+
+    /* SECTION NAVIGATION */
+    .section { display:none; }
+    .section.active { display:block; }
+
+    /* PET CARDS */
+    .pets-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:16px; }
+    .pet-card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); overflow:hidden; cursor:pointer; transition:transform .2s, box-shadow .2s; }
+    .pet-card:hover { transform:translateY(-2px); box-shadow:0 8px 32px rgba(0,0,0,.1); }
+    .pet-photo { width:100%; height:160px; background:linear-gradient(135deg,#e0f7fa,#b2ebf2); display:flex; align-items:center; justify-content:center; position:relative; overflow:hidden; }
+    .pet-photo img { width:100%; height:100%; object-fit:cover; }
+    .pet-photo-placeholder { color:var(--teal); }
+    .pet-photo-placeholder svg { width:56px; height:56px; }
+    .pet-info { padding:16px; }
+    .pet-name { font-size:1rem; font-weight:700; }
+    .pet-meta { font-size:.78rem; color:var(--muted); margin-top:4px; display:flex; gap:8px; flex-wrap:wrap; }
+    .pet-tag { background:var(--teal-light); color:var(--teal); font-size:.7rem; font-weight:600; padding:2px 8px; border-radius:20px; }
+    .btn-add-pet { display:flex; align-items:center; justify-content:center; gap:8px; width:100%; padding:12px; border:2px dashed var(--border); border-radius:var(--radius); background:transparent; color:var(--muted); font-size:.875rem; font-weight:600; cursor:pointer; transition:border-color .2s, color .2s; }
+    .btn-add-pet:hover { border-color:var(--teal); color:var(--teal); }
+
+    /* APPOINTMENT CARDS */
+    .appt-list { display:flex; flex-direction:column; gap:12px; }
+    .appt-card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); padding:16px 20px; display:flex; align-items:center; gap:16px; }
+    .appt-date-box { background:var(--teal-light); border-radius:10px; padding:8px 12px; text-align:center; flex-shrink:0; min-width:52px; }
+    .appt-day { font-size:1.4rem; font-weight:800; color:var(--teal); line-height:1; }
+    .appt-month { font-size:.65rem; font-weight:700; text-transform:uppercase; color:var(--teal); }
+    .appt-details { flex:1; }
+    .appt-title { font-size:.9rem; font-weight:600; }
+    .appt-sub { font-size:.78rem; color:var(--muted); margin-top:2px; }
+    .badge { display:inline-flex; align-items:center; padding:3px 10px; border-radius:20px; font-size:.7rem; font-weight:700; }
+    .badge-pending { background:var(--amber-light); color:var(--amber); }
+    .badge-confirmed { background:var(--green-light); color:var(--green); }
+    .badge-cancelled { background:var(--red-light); color:var(--red); }
+    .badge-completed { background:#e0e7ff; color:#4338ca; }
+
+    /* CALENDAR */
+    .calendar-wrap { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); overflow:hidden; }
+    .cal-header { padding:16px 24px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--border); }
+    .cal-month { font-size:1.15rem; font-weight:800; }
+    .cal-nav { display:flex; gap:4px; }
+    .cal-nav-btn { width:32px; height:32px; border:1px solid var(--border); border-radius:8px; background:none; cursor:pointer; display:flex; align-items:center; justify-content:center; transition:background .2s; }
+    .cal-nav-btn:hover { background:var(--bg); }
+    .cal-nav-btn svg { width:14px; height:14px; color:var(--muted); }
+    .cal-grid { display:grid; grid-template-columns:repeat(7,1fr); }
+    .cal-dow { text-align:center; font-size:.68rem; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); padding:8px 4px 6px; background:var(--bg); border-bottom:1px solid var(--border); }
+    .cal-day { min-height:96px; padding:5px 4px 4px; border-right:1px solid var(--border); border-bottom:1px solid var(--border); overflow:hidden; min-width:0; }
+    .cal-day:nth-child(7n) { border-right:none; }
+    .cal-day:hover { background:#fafbfc; }
+    .cal-dn { font-size:.75rem; font-weight:600; display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px; border-radius:50%; margin-bottom:3px; }
+    .cal-day.other-month .cal-dn { color:#d1d5db; }
+    .cal-day.today .cal-dn { background:var(--teal); color:#fff; font-weight:800; }
+    /* EVENT CHIP — compact single‑line Google Calendar style */
+    .cal-chip { display:flex; align-items:center; gap:4px; height:22px; border-radius:5px; padding:0 6px 0 3px; margin-bottom:2px; cursor:pointer; overflow:hidden; min-width:0; transition:filter .15s; }
+    .cal-chip:hover { filter:brightness(.93); }
+    .cal-chip.status-cancelada { opacity:.45; }
+    .cal-chip-avatar { width:14px; height:14px; border-radius:50%; object-fit:cover; flex-shrink:0; border:1.5px solid rgba(255,255,255,.7); }
+    .cal-chip-avatar-svg { width:14px; height:14px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; }
+    .cal-chip-text { font-size:.62rem; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1; }
+    .cal-more { font-size:.6rem; color:var(--muted); font-weight:600; padding:1px 4px; margin-top:1px; }
+
+    /* SHOP */
+    .products-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:16px; }
+    .product-card { background:var(--card); border-radius:var(--radius); box-shadow:var(--shadow); border:1px solid var(--border); overflow:hidden; transition:transform .2s; }
+    .product-card:hover { transform:translateY(-2px); }
+    .product-img { width:100%; height:140px; background:var(--bg); display:flex; align-items:center; justify-content:center; }
+    .product-img img { width:100%; height:100%; object-fit:cover; }
+    .product-img svg { width:48px; height:48px; color:var(--border); }
+    .product-body { padding:14px; }
+    .product-cat { font-size:.68rem; font-weight:700; text-transform:uppercase; letter-spacing:.05em; color:var(--teal); margin-bottom:4px; }
+    .product-name { font-size:.9rem; font-weight:700; margin-bottom:4px; }
+    .product-desc { font-size:.75rem; color:var(--muted); margin-bottom:12px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+    .product-footer { display:flex; align-items:center; justify-content:space-between; }
+    .product-price { font-size:1.05rem; font-weight:800; color:var(--text); }
+    .btn-cart { background:var(--teal); color:#fff; border:none; border-radius:8px; padding:7px 14px; font-size:.8rem; font-weight:700; cursor:pointer; transition:background .2s; }
+    .btn-cart:hover { background:#0e7490; }
+    .btn-cart.added { background:var(--green); }
+
+    /* CART DRAWER */
+    .cart-drawer { position:fixed; right:0; top:0; height:100vh; width:360px; background:var(--white); box-shadow:-4px 0 24px rgba(0,0,0,.12); z-index:200; transform:translateX(100%); transition:transform .3s; display:flex; flex-direction:column; }
+    .cart-drawer.open { transform:translateX(0); }
+    .cart-head { padding:20px 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; }
+    .cart-head h3 { font-size:1rem; font-weight:700; }
+    .cart-body { flex:1; overflow-y:auto; padding:16px 24px; }
+    .cart-item { display:flex; gap:12px; align-items:center; padding:12px 0; border-bottom:1px solid var(--border); }
+    .cart-item-name { font-size:.875rem; font-weight:600; }
+    .cart-item-price { font-size:.78rem; color:var(--muted); }
+    .cart-qty { display:flex; align-items:center; gap:6px; margin-left:auto; }
+    .qty-btn { width:26px; height:26px; border:1px solid var(--border); border-radius:6px; background:none; cursor:pointer; font-size:1rem; display:flex; align-items:center; justify-content:center; }
+    .cart-foot { padding:20px 24px; border-top:1px solid var(--border); }
+    .cart-total { display:flex; justify-content:space-between; font-size:1rem; font-weight:700; margin-bottom:16px; }
+    .overlay { position:fixed; inset:0; background:rgba(0,0,0,.4); z-index:190; display:none; }
+    .overlay.show { display:block; }
+
+    /* MODAL */
+    .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.5); z-index:300; display:none; align-items:center; justify-content:center; }
+    .modal-bg.show { display:flex; }
+    .modal { background:var(--white); border-radius:20px; width:100%; max-width:480px; box-shadow:0 24px 64px rgba(0,0,0,.2); overflow:hidden; }
+    .modal-header { padding:24px 28px 0; display:flex; align-items:center; justify-content:space-between; }
+    .modal-title { font-size:1.1rem; font-weight:700; }
+    .modal-body { padding:20px 28px 28px; }
+    .btn-close-modal { width:32px; height:32px; border-radius:50%; border:1px solid var(--border); background:none; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+
+    /* FORMS */
+    .form-row { margin-bottom:16px; }
+    .form-label { display:block; font-size:.8rem; font-weight:600; color:var(--muted); margin-bottom:6px; }
+    .form-input, .form-select, .form-textarea { width:100%; padding:10px 14px; border:1.5px solid var(--border); border-radius:10px; font-size:.875rem; font-family:inherit; outline:none; transition:border-color .2s; background:var(--bg); }
+    .form-input:focus, .form-select:focus, .form-textarea:focus { border-color:var(--teal); background:#fff; }
+    .form-textarea { resize:vertical; min-height:80px; }
+    .form-grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+
+    /* BUTTONS */
+    .btn { display:inline-flex; align-items:center; gap:8px; padding:10px 20px; border-radius:10px; font-size:.875rem; font-weight:600; cursor:pointer; transition:all .2s; border:none; font-family:inherit; }
+    .btn-primary { background:var(--teal); color:#fff; }
+    .btn-primary:hover { background:#0e7490; }
+    .btn-secondary { background:var(--bg); color:var(--text); border:1.5px solid var(--border); }
+    .btn-secondary:hover { background:var(--border); }
+    .btn-danger { background:var(--red-light); color:var(--red); }
+    .btn-danger:hover { background:#fca5a5; }
+    .btn-full { width:100%; justify-content:center; }
+    .btn svg { width:16px; height:16px; }
+
+    /* HEALTH CHART */
+    .health-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    .health-record { display:flex; gap:12px; align-items:flex-start; padding:12px 0; border-bottom:1px solid var(--border); }
+    .record-icon { width:36px; height:36px; border-radius:10px; display:flex; align-items:center; justify-content:center; flex-shrink:0; background:var(--teal-light); }
+    .record-icon svg { width:18px; height:18px; color:var(--teal); }
+    .record-title { font-size:.875rem; font-weight:600; }
+    .record-meta { font-size:.75rem; color:var(--muted); margin-top:2px; }
+
+    /* FILTER PILLS */
+    .filter-pills { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:20px; }
+    .pill { padding:6px 16px; border-radius:20px; font-size:.78rem; font-weight:600; border:1.5px solid var(--border); background:none; cursor:pointer; transition:all .2s; }
+    .pill.active { background:var(--teal); border-color:var(--teal); color:#fff; }
+    .pill:not(.active):hover { border-color:var(--teal); color:var(--teal); }
+
+    /* TWO-COL */
+    .two-col { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+    .three-col { display:grid; grid-template-columns:1fr 1fr 1fr; gap:20px; }
+    @media (max-width:1100px) { .three-col { grid-template-columns:1fr 1fr; } }
+    @media (max-width:800px) { .two-col, .three-col { grid-template-columns:1fr; } .health-grid { grid-template-columns:1fr; } }
+
+    /* EMPTY STATE */
+    .empty-state { text-align:center; padding:48px 24px; color:var(--muted); }
+    .empty-state svg { width:56px; height:56px; color:var(--border); margin:0 auto 16px; display:block; }
+    .empty-state h3 { font-size:1rem; font-weight:700; color:var(--text); margin-bottom:8px; }
+    .empty-state p { font-size:.85rem; }
+
+    /* PET DETAIL */
+    .pet-detail-header { display:flex; gap:24px; align-items:flex-start; margin-bottom:24px; }
+    .pet-detail-photo { width:96px; height:96px; border-radius:20px; background:var(--teal-light); display:flex; align-items:center; justify-content:center; flex-shrink:0; overflow:hidden; }
+    .pet-detail-photo img { width:100%; height:100%; object-fit:cover; }
+    .pet-detail-info h2 { font-size:1.4rem; font-weight:800; }
+    .pet-detail-tags { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+    .info-table { width:100%; border-collapse:collapse; }
+    .info-table td { padding:8px 0; font-size:.875rem; border-bottom:1px solid var(--border); }
+    .info-table td:first-child { color:var(--muted); width:120px; }
+    .info-table td:last-child { font-weight:600; }
+
+    /* ALERTS */
+    .alert { padding:12px 16px; border-radius:10px; font-size:.85rem; font-weight:500; margin-bottom:16px; }
+    .alert-error { background:var(--red-light); color:var(--red); }
+    .alert-success { background:var(--green-light); color:var(--green); }
+
+    /* SCROLL */
+    ::-webkit-scrollbar { width:6px; height:6px; }
+    ::-webkit-scrollbar-track { background:transparent; }
+    ::-webkit-scrollbar-thumb { background:var(--border); border-radius:3px; }
+  </style>
+</head>
+<body>
+<div class="layout">
+
+  <!-- SIDEBAR -->
+  <aside class="sidebar">
+    <div class="sidebar-top">
+      <div class="logo">Vet<span>Care</span></div>
+      <span class="role-badge">Cliente</span>
+    </div>
+    <div class="sidebar-user">
+      <div class="avatar">{initials}</div>
+      <div>
+        <div class="user-name">{profile.full_name ?? 'Usuario'}</div>
+        <div class="user-email">{profile.email}</div>
+      </div>
+    </div>
+    <nav>
+      <div class="nav-section">Principal</div>
+      <button class="nav-item active" data-section="inicio">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+        Inicio
+      </button>
+      <button class="nav-item" data-section="mascotas">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>
+        Mis Mascotas
+        {pets && pets.length > 0 && <span class="nav-badge" style="background:var(--teal);margin-left:auto">{pets.length}</span>}
+      </button>
+      <button class="nav-item" data-section="citas">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        Mis Citas
+        {upcomingAppts.length > 0 && <span class="nav-badge">{upcomingAppts.length}</span>}
+      </button>
+      <button class="nav-item" data-section="tienda">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 001.99 1.61h9.66a2 2 0 001.99-1.61L23 6H6"/></svg>
+        Tienda
+        {cartCount > 0 && <span class="nav-badge">{cartCount}</span>}
+      </button>
+      <div class="nav-section" style="margin-top:8px">Cuenta</div>
+      <a class="nav-item" href="/api/auth/logout">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        Cerrar sesión
+      </a>
+    </nav>
+  </aside>
+
+  <!-- MAIN CONTENT -->
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-title" id="topbar-title">Inicio</div>
+      <div class="topbar-right">
+        <button class="btn btn-secondary" style="padding:7px 14px;font-size:.8rem;" onclick="openModal('modal-cita')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          Nueva cita
+        </button>
+        <button class="btn btn-primary" style="padding:7px 14px;font-size:.8rem;position:relative" onclick="toggleCart()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 001.99 1.61h9.66a2 2 0 001.99-1.61L23 6H6"/></svg>
+          Carrito {cartCount > 0 && <span style="background:rgba(255,255,255,.3);border-radius:20px;padding:0 6px;font-size:.7rem">{cartCount}</span>}
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+
+      <!-- ══ INICIO ══ -->
+      <section class="section active" id="section-inicio">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--teal-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>
+            </div>
+            <div>
+              <div class="stat-value">{pets?.length ?? 0}</div>
+              <div class="stat-label">Mascotas</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--amber-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            </div>
+            <div>
+              <div class="stat-value">{upcomingAppts.length}</div>
+              <div class="stat-label">Citas próximas</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="background:var(--green-light)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/></svg>
+            </div>
+            <div>
+              <div class="stat-value">{pastAppts.filter(a=>a.status==='completada').length}</div>
+              <div class="stat-label">Visitas completadas</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="background:#f3e8ff">
+              <svg viewBox="0 0 24 24" fill="none" stroke="#9333ea" stroke-width="2"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 001.99 1.61h9.66a2 2 0 001.99-1.61L23 6H6"/></svg>
+            </div>
+            <div>
+              <div class="stat-value">{cartCount}</div>
+              <div class="stat-label">En carrito</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Próximas citas</span>
+              <button class="btn btn-secondary" style="padding:6px 12px;font-size:.78rem" onclick="switchSection('citas')">Ver todas</button>
+            </div>
+            <div class="card-body">
+              {upcomingAppts.length === 0 ? (
+                <div class="empty-state" style="padding:24px">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="width:40px;height:40px;margin:0 auto 10px"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                  <p>Sin citas próximas</p>
+                </div>
+              ) : (
+                <div class="appt-list">
+                  {upcomingAppts.slice(0,3).map(a => {
+                    const d = new Date(a.appointment_date);
+                    return (
+                      <div class="appt-card" style="box-shadow:none;border:1px solid var(--border)">
+                        <div class="appt-date-box">
+                          <div class="appt-day">{d.getDate()}</div>
+                          <div class="appt-month">{d.toLocaleString('es',{month:'short'})}</div>
+                        </div>
+                        <div class="appt-details">
+                          <div class="appt-title">{a.reason}</div>
+                          <div class="appt-sub">{a.pets?.name} &middot; {d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}</div>
+                        </div>
+                        <span class={`badge badge-${a.status === 'confirmada' ? 'confirmed' : 'pending'}`}>{a.status}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Mis mascotas</span>
+              <button class="btn btn-secondary" style="padding:6px 12px;font-size:.78rem" onclick="switchSection('mascotas')">Ver todas</button>
+            </div>
+            <div class="card-body">
+              {(!pets || pets.length === 0) ? (
+                <div class="empty-state" style="padding:24px">
+                  <p>No has registrado mascotas aún</p>
+                </div>
+              ) : (
+                <div style="display:flex;flex-direction:column;gap:10px">
+                  {pets.slice(0,4).map(p => (
+                    <div style="display:flex;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--border);cursor:pointer" onclick={`switchSection('mascotas')`}>
+                      <div style="width:44px;height:44px;border-radius:12px;background:var(--teal-light);display:flex;align-items:center;justify-content:center;flex-shrink:0;overflow:hidden">
+                        {p.photo_url
+                          ? <img src={p.photo_url} alt={p.name} style="width:100%;height:100%;object-fit:cover"/>
+                          : <svg viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2" style="width:22px;height:22px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>
+                        }
+                      </div>
+                      <div style="flex:1">
+                        <div style="font-size:.875rem;font-weight:600">{p.name}</div>
+                        <div style="font-size:.75rem;color:var(--muted)">{p.species}{p.breed ? ` · ${p.breed}` : ''}</div>
+                      </div>
+                      {p.weight_kg && <span style="font-size:.78rem;font-weight:600;color:var(--muted)">{p.weight_kg} kg</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ══ MASCOTAS ══ -->
+      <section class="section" id="section-mascotas">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
+          <h2 style="font-size:1.2rem;font-weight:800">Mis Mascotas</h2>
+          <button class="btn btn-primary" onclick="openModal('modal-pet')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Agregar mascota
+          </button>
+        </div>
+
+        {(!pets || pets.length === 0) ? (
+          <div class="empty-state card card-body" style="padding:64px 24px">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>
+            <h3>Sin mascotas registradas</h3>
+            <p>Agrega tu primera mascota para hacer seguimiento de su salud</p>
+            <button class="btn btn-primary" style="margin-top:16px" onclick="openModal('modal-pet')">Agregar primera mascota</button>
+          </div>
+        ) : (
+          <div class="pets-grid">
+            {pets.map(p => (
+              <div class="pet-card" onclick={`openPetDetail('${p.id}','${p.name}','${p.species}','${p.breed??''}','${p.weight_kg??''}','${p.birth_date??''}','${p.photo_url??''}')`}>
+                <div class="pet-photo">
+                  {p.photo_url
+                    ? <img src={p.photo_url} alt={p.name}/>
+                    : <div class="pet-photo-placeholder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg></div>
+                  }
+                </div>
+                <div class="pet-info">
+                  <div class="pet-name">{p.name}</div>
+                  <div class="pet-meta">
+                    <span class="pet-tag">{p.species}</span>
+                    {p.breed && <span>{p.breed}</span>}
+                    {p.weight_kg && <span>{p.weight_kg} kg</span>}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <!-- ══ CITAS ══ -->
+      <section class="section" id="section-citas">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
+          <h2 style="font-size:1.2rem;font-weight:800">Mis Citas</h2>
+          <button class="btn btn-primary" onclick="openModal('modal-cita')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Nueva cita
+          </button>
+        </div>
+
+        <!-- CALENDARIO GRANDE -->
+        <div class="calendar-wrap" style="margin-bottom:28px">
+          <div class="cal-header">
+            <span class="cal-month" id="cal-label"></span>
+            <div style="display:flex;align-items:center;gap:12px">
+              <span id="cal-month-stat" style="font-size:.8rem;color:var(--muted)"></span>
+              <div class="cal-nav">
+                <button class="cal-nav-btn" onclick="calPrev()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
+                <button class="cal-nav-btn" onclick="calNext()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></button>
+              </div>
+            </div>
+          </div>
+          <div class="cal-grid" id="cal-grid"></div>
+        </div>
+
+        <!-- LISTA DE CITAS -->
+        <div>
+          <div class="filter-pills">
+            <button class="pill active" data-filter="upcoming">Próximas</button>
+            <button class="pill" data-filter="past">Historial</button>
+          </div>
+            <div id="appts-upcoming" class="appt-list">
+              {upcomingAppts.length === 0
+                ? <div class="empty-state" style="padding:32px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="width:40px;height:40px;margin:0 auto 8px"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/></svg><p>Sin citas próximas</p></div>
+                : upcomingAppts.map(a => {
+                    const d = new Date(a.appointment_date);
+                    return (
+                      <div class="appt-card">
+                        <div class="appt-date-box">
+                          <div class="appt-day">{d.getDate()}</div>
+                          <div class="appt-month">{d.toLocaleString('es',{month:'short'})}</div>
+                        </div>
+                        <div style="width:52px;height:52px;border-radius:12px;background:var(--teal-light);overflow:hidden;display:flex;align-items:center;justify-content:center;flex-shrink:0">
+                          {(() => { const pet = pets?.find(p => p.id === a.pet_id); return pet?.photo_url ? <img src={pet.photo_url} alt={pet.name} style="width:100%;height:100%;object-fit:cover"/> : <svg viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="1.5" style="width:26px;height:26px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>; })()}
+                        </div>
+                        <div class="appt-details">
+                          <div class="appt-title">{a.reason}</div>
+                          <div class="appt-sub">{a.pets?.name} &middot; {d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}</div>
+                        </div>
+                        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px">
+                          <span class={`badge badge-${a.status === 'confirmada' ? 'confirmed' : 'pending'}`}>{a.status}</span>
+                          <button onclick={`cancelAppt('${a.id}')`} style="font-size:.72rem;color:var(--red);background:none;border:none;cursor:pointer;font-weight:600">Cancelar</button>
+                        </div>
+                      </div>
+                    );
+                  })
+              }
+            </div>
+            <div id="appts-past" class="appt-list" style="display:none">
+              {pastAppts.length === 0
+                ? <div class="empty-state" style="padding:32px"><p>Sin historial de citas</p></div>
+                : pastAppts.map(a => {
+                    const d = new Date(a.appointment_date);
+                    return (
+                      <div class="appt-card">
+                        <div class="appt-date-box" style="background:var(--bg)">
+                          <div class="appt-day" style="color:var(--muted)">{d.getDate()}</div>
+                          <div class="appt-month" style="color:var(--muted)">{d.toLocaleString('es',{month:'short'})}</div>
+                        </div>
+                        <div style="width:52px;height:52px;border-radius:12px;background:var(--bg);border:1px solid var(--border);overflow:hidden;display:flex;align-items:center;justify-content:center;flex-shrink:0">
+                          {(() => { const pet = pets?.find(p => p.id === a.pet_id); return pet?.photo_url ? <img src={pet.photo_url} alt={pet.name} style="width:100%;height:100%;object-fit:cover"/> : <svg viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.5" style="width:26px;height:26px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>; })()}
+                        </div>
+                        <div class="appt-details">
+                          <div class="appt-title">{a.reason}</div>
+                          <div class="appt-sub">{a.pets?.name} &middot; {d.toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'})}</div>
+                        </div>
+                        <span class={`badge badge-${a.status === 'completada' ? 'completed' : 'cancelled'}`}>{a.status}</span>
+                      </div>
+                    );
+                  })
+              }
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ══ TIENDA ══ -->
+      <section class="section" id="section-tienda">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
+          <h2 style="font-size:1.2rem;font-weight:800">Tienda</h2>
+          <button class="btn btn-primary" onclick="toggleCart()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 001.99 1.61h9.66a2 2 0 001.99-1.61L23 6H6"/></svg>
+            Ver carrito ({cartCount})
+          </button>
+        </div>
+        <div class="filter-pills" id="shop-filters">
+          <button class="pill active" data-cat="all">Todos</button>
+          <button class="pill" data-cat="alimento">Alimentos</button>
+          <button class="pill" data-cat="medicamento">Medicamentos</button>
+          <button class="pill" data-cat="accesorio">Accesorios</button>
+          <button class="pill" data-cat="higiene">Higiene</button>
+        </div>
+        <div class="products-grid" id="products-grid">
+          {products?.map(p => (
+            <div class="product-card" data-cat={p.category}>
+              <div class="product-img">
+                {p.image_url
+                  ? <img src={p.image_url} alt={p.name}/>
+                  : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                }
+              </div>
+              <div class="product-body">
+                <div class="product-cat">{p.category}</div>
+                <div class="product-name">{p.name}</div>
+                <div class="product-desc">{p.description}</div>
+                <div class="product-footer">
+                  <span class="product-price">${p.price.toLocaleString('es-CL')}</span>
+                  <button class="btn-cart" data-pid={p.id} onclick={`addToCart('${p.id}','${p.name}',${p.price})`}>Agregar</button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+    </div><!-- /content -->
+  </main>
+</div>
+
+<!-- CART DRAWER -->
+<div class="overlay" id="overlay" onclick="toggleCart()"></div>
+<div class="cart-drawer" id="cart-drawer">
+  <div class="cart-head">
+    <h3>Tu carrito</h3>
+    <button class="btn-close-modal" onclick="toggleCart()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+  <div class="cart-body" id="cart-body">
+    <div class="empty-state" style="padding:40px 0">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="width:40px;height:40px;margin:0 auto 10px"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 001.99 1.61h9.66a2 2 0 001.99-1.61L23 6H6"/></svg>
+      <p>Carrito vacío</p>
+    </div>
+  </div>
+  <div class="cart-foot">
+    <div class="cart-total"><span>Total</span><span id="cart-total-val">$0</span></div>
+    <button class="btn btn-primary btn-full" onclick="checkout()">Confirmar compra</button>
+  </div>
+</div>
+
+<!-- MODAL NUEVA CITA -->
+<div class="modal-bg" id="modal-cita">
+  <div class="modal">
+    <div class="modal-header">
+      <span class="modal-title">Agendar cita</span>
+      <button class="btn-close-modal" onclick="closeModal('modal-cita')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="alert alert-error" id="cita-error" style="display:none"></div>
+      <form id="form-cita">
+        <div class="form-row">
+          <label class="form-label">Mascota</label>
+          <select class="form-select" name="pet_id" required>
+            <option value="">Selecciona una mascota</option>
+            {pets?.map(p => <option value={p.id}>{p.name} ({p.species})</option>)}
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="form-label">Motivo de la consulta</label>
+          <input class="form-input" name="reason" placeholder="Ej: Chequeo anual, vacuna..." required/>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label">Fecha</label>
+            <input class="form-input" type="date" name="date" required/>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Hora</label>
+            <input class="form-input" type="time" name="time" required/>
+          </div>
+        </div>
+        <div class="form-row">
+          <label class="form-label">Notas adicionales (opcional)</label>
+          <textarea class="form-textarea" name="notes" placeholder="Síntomas, observaciones..."></textarea>
+        </div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:4px">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-cita')">Cancelar</button>
+          <button type="submit" class="btn btn-primary" id="btn-cita-submit">Agendar cita</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL AGREGAR MASCOTA -->
+<div class="modal-bg" id="modal-pet">
+  <div class="modal">
+    <div class="modal-header">
+      <span class="modal-title">Agregar mascota</span>
+      <button class="btn-close-modal" onclick="closeModal('modal-pet')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="alert alert-error" id="pet-error" style="display:none"></div>
+      <form id="form-pet">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label">Nombre</label>
+            <input class="form-input" name="name" placeholder="Nombre de la mascota" required/>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Especie</label>
+            <select class="form-select" name="species" required>
+              <option value="">Seleccionar</option>
+              <option>Perro</option><option>Gato</option><option>Ave</option><option>Conejo</option><option>Otro</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label">Raza (opcional)</label>
+            <input class="form-input" name="breed" placeholder="Ej: Labrador"/>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Peso (kg)</label>
+            <input class="form-input" type="number" name="weight_kg" step="0.1" placeholder="0.0"/>
+          </div>
+        </div>
+        <div class="form-row">
+          <label class="form-label">Fecha de nacimiento (opcional)</label>
+          <input class="form-input" type="date" name="birth_date"/>
+        </div>
+        <div class="form-row">
+          <label class="form-label">Notas</label>
+          <textarea class="form-textarea" name="notes" placeholder="Información adicional..."></textarea>
+        </div>
+        <div style="display:flex;gap:10px;justify-content:flex-end">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-pet')">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Guardar mascota</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL DETALLE MASCOTA -->
+<div class="modal-bg" id="modal-pet-detail" style="padding:20px">
+  <div class="modal" style="max-width:600px;max-height:90vh;overflow-y:auto">
+    <div class="modal-header">
+      <span class="modal-title" id="pet-detail-name">Detalle</span>
+      <button class="btn-close-modal" onclick="closeModal('modal-pet-detail')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div id="pet-detail-body"></div>
+    </div>
+  </div>
+</div>
+
+<div id="__cliente_data" style="display:none" set:text={JSON.stringify({ appointments: appointments?.map((a: any) => ({ id: a.id, date: a.appointment_date, reason: a.reason ?? '', status: a.status ?? '', pet_name: a.pets?.name ?? '', pet_photo: a.pets?.photo_url ?? '' })) ?? [], cart: cartItems?.map((i: any) => ({ id: i.product_id, name: i.products?.name ?? '', price: i.products?.price ?? 0, qty: i.quantity })) ?? [] })}></div>
+
+<script>
+  const __d = JSON.parse(document.getElementById('__cliente_data')!.textContent!);
+  // ── NAV SECTIONS ──────────────────────────────
+  const sectionTitles: Record<string,string> = { inicio:'Inicio', mascotas:'Mis Mascotas', citas:'Mis Citas', tienda:'Tienda' };
+
+  function switchSection(id: string) {
+    document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+    const sec = document.getElementById(`section-${id}`);
+    if (sec) sec.classList.add('active');
+    const navBtn = document.querySelector(`[data-section="${id}"]`);
+    if (navBtn) navBtn.classList.add('active');
+    const titleEl = document.getElementById('topbar-title');
+    if (titleEl) titleEl.textContent = sectionTitles[id] ?? id;
+  }
+
+  document.querySelectorAll('[data-section]').forEach(btn => {
+    btn.addEventListener('click', () => switchSection((btn as HTMLElement).dataset.section!));
+  });
+
+  // ── CALENDAR ──────────────────────────────────
+  let calYear = new Date().getFullYear();
+  let calMonth = new Date().getMonth();
+
+  type CalAppt = { id: string; date: string; reason: string; status: string; pet_name: string; pet_photo: string };
+  const serverAppts: CalAppt[] = __d.appointments;
+
+  // Pastel palette: [bg, text/border color]
+  const CHIP_COLORS: [string,string][] = [
+    ['#dbeafe','#1d4ed8'], // blue
+    ['#ede9fe','#6d28d9'], // purple
+    ['#d1fae5','#065f46'], // green
+    ['#fce7f3','#9d174d'], // pink
+    ['#fef3c7','#92400e'], // amber
+    ['#cffafe','#0e7490'], // teal
+    ['#fae8ff','#7e22ce'], // fuchsia
+    ['#dcfce7','#166534'], // lime-green
+  ];
+  // Assign a stable color per pet name (hash)
+  function chipColor(petName: string): [string,string] {
+    let h = 0; for (let i = 0; i < petName.length; i++) h = (h * 31 + petName.charCodeAt(i)) & 0xffff;
+    return CHIP_COLORS[h % CHIP_COLORS.length];
+  }
+
+  function renderCalendar() {
+    const label   = document.getElementById('cal-label')!;
+    const statEl  = document.getElementById('cal-month-stat')!;
+    const grid    = document.getElementById('cal-grid')!;
+    const months  = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+    label.textContent = `${months[calMonth]} ${calYear}`;
+    const days = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
+    const firstDay    = new Date(calYear, calMonth, 1).getDay();
+    const daysInMonth = new Date(calYear, calMonth+1, 0).getDate();
+    const today       = new Date();
+    const monthStr    = `${calYear}-${String(calMonth+1).padStart(2,'0')}`;
+    const monthCount  = serverAppts.filter(a => a.date?.startsWith(monthStr) && a.status !== 'cancelada').length;
+    statEl.textContent = monthCount > 0 ? `${monthCount} cita${monthCount>1?'s':''} este mes` : '';
+
+    let html = days.map(d => `<div class="cal-dow">${d}</div>`).join('');
+    for (let i = 0; i < firstDay; i++) html += `<div class="cal-day other-month"><div class="cal-dn"></div></div>`;
+    for (let d = 1; d <= daysInMonth; d++) {
+      const isToday = d === today.getDate() && calMonth === today.getMonth() && calYear === today.getFullYear();
+      const dateStr  = `${calYear}-${String(calMonth+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+      const dayAppts = serverAppts.filter(a => a.date?.startsWith(dateStr));
+      const MAX_VISIBLE = 3;
+      const visible  = dayAppts.slice(0, MAX_VISIBLE);
+      const overflow = dayAppts.length - MAX_VISIBLE;
+
+      let chips = '';
+      for (const a of visible) {
+        const time  = a.date ? new Date(a.date).toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'}) : '';
+        const label2 = a.pet_name || a.reason || 'Cita';
+        const [bg, fg] = a.status === 'cancelada' ? ['#f3f4f6','#9ca3af'] : chipColor(label2);
+        const avatarHtml = a.pet_photo
+          ? `<img src="${a.pet_photo}" width="14" height="14" class="cal-chip-avatar" style="width:14px;height:14px;min-width:14px;max-width:14px;background:${bg}"/>`
+          : `<div class="cal-chip-avatar-svg" style="width:14px;height:14px;min-width:14px;background:${fg}22"><svg viewBox="0 0 24 24" fill="none" stroke="${fg}" stroke-width="2.5" style="width:8px;height:8px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg></div>`;
+        chips += `<div class="cal-chip status-${a.status}" style="background:${bg}" title="${a.reason} · ${label2} · ${time}">${avatarHtml}<span class="cal-chip-text" style="color:${fg}">${time} ${label2}</span></div>`;
+      }
+      if (overflow > 0) chips += `<div class="cal-more">+${overflow} más</div>`;
+
+      html += `<div class="cal-day${isToday?' today':''}${dayAppts.length===0?' other-month-day':''}"><div class="cal-dn">${d}</div>${chips}</div>`;
+    }
+    grid.innerHTML = html;
+  }
+  function calPrev() { calMonth--; if (calMonth < 0) { calMonth=11; calYear--; } renderCalendar(); }
+  function calNext() { calMonth++; if (calMonth > 11) { calMonth=0; calYear++; } renderCalendar(); }
+  renderCalendar();
+
+  // ── FILTER APPOINTMENTS ───────────────────────
+  document.querySelectorAll('[data-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-filter]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const f = (btn as HTMLElement).dataset.filter;
+      (document.getElementById('appts-upcoming') as HTMLElement).style.display = f==='upcoming'?'':'none';
+      (document.getElementById('appts-past') as HTMLElement).style.display = f==='past'?'':'none';
+    });
+  });
+
+  // ── SHOP FILTER ───────────────────────────────
+  document.querySelectorAll('#shop-filters .pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#shop-filters .pill').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const cat = (btn as HTMLElement).dataset.cat;
+      document.querySelectorAll('#products-grid .product-card').forEach((card: Element) => {
+        const c = card as HTMLElement;
+        c.style.display = (cat === 'all' || c.dataset.cat === cat) ? '' : 'none';
+      });
+    });
+  });
+
+  // ── CART STATE ────────────────────────────────
+  type CartItem = { id: string; name: string; price: number; qty: number };
+  let cart: CartItem[] = [];
+
+  // Load from server
+  const serverCart: CartItem[] = __d.cart;
+  cart = serverCart;
+  renderCart();
+
+  function renderCart() {
+    const body = document.getElementById('cart-body')!;
+    const totalEl = document.getElementById('cart-total-val')!;
+    if (cart.length === 0) {
+      body.innerHTML = `<div class="empty-state" style="padding:40px 0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="width:40px;height:40px;margin:0 auto 10px"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 001.99 1.61h9.66a2 2 0 001.99-1.61L23 6H6"/></svg><p>Carrito vacío</p></div>`;
+      totalEl.textContent = '$0';
+      return;
+    }
+    body.innerHTML = cart.map(item => `
+      <div class="cart-item">
+        <div style="flex:1"><div class="cart-item-name">${item.name}</div><div class="cart-item-price">$${item.price.toLocaleString('es-CL')} c/u</div></div>
+        <div class="cart-qty">
+          <button class="qty-btn" onclick="updateQty('${item.id}',-1)">−</button>
+          <span style="font-size:.875rem;font-weight:600;min-width:20px;text-align:center">${item.qty}</span>
+          <button class="qty-btn" onclick="updateQty('${item.id}',1)">+</button>
+        </div>
+      </div>`).join('');
+    const total = cart.reduce((s,i) => s + i.price * i.qty, 0);
+    totalEl.textContent = `$${total.toLocaleString('es-CL')}`;
+  }
+  renderCart();
+
+  function toggleCart() {
+    document.getElementById('cart-drawer')!.classList.toggle('open');
+    document.getElementById('overlay')!.classList.toggle('show');
+  }
+
+  async function addToCart(id: string, name: string, price: number) {
+    const existing = cart.find(i => i.id === id);
+    if (existing) { existing.qty++; }
+    else { cart.push({ id, name, price, qty: 1 }); }
+    renderCart();
+    const btn = document.querySelector(`[data-pid="${id}"]`) as HTMLButtonElement;
+    if (btn) { btn.textContent = 'Agregado'; btn.classList.add('added'); setTimeout(() => { btn.textContent = 'Agregar'; btn.classList.remove('added'); }, 1500); }
+    await fetch('/api/cart/add', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ product_id: id, quantity: 1 }) });
+  }
+
+  function updateQty(id: string, delta: number) {
+    const item = cart.find(i => i.id === id);
+    if (!item) return;
+    item.qty += delta;
+    if (item.qty <= 0) cart = cart.filter(i => i.id !== id);
+    renderCart();
+  }
+
+  async function checkout() {
+    if (cart.length === 0) return;
+    const res = await fetch('/api/cart/checkout', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ items: cart }) });
+    if (res.ok) {
+      cart = []; renderCart(); toggleCart();
+      alert('Compra realizada con éxito');
+    }
+  }
+
+  // ── MODALS ────────────────────────────────────
+  function openModal(id: string)  { document.getElementById(id)!.classList.add('show'); }
+  function closeModal(id: string) { document.getElementById(id)!.classList.remove('show'); }
+
+  // ── NUEVA CITA FORM ───────────────────────────
+  (document.getElementById('form-cita') as HTMLFormElement).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const btn = document.getElementById('btn-cita-submit') as HTMLButtonElement;
+    const errEl = document.getElementById('cita-error') as HTMLElement;
+    btn.textContent = 'Agendando...'; btn.disabled = true;
+    const date = fd.get('date') as string;
+    const time = fd.get('time') as string;
+    const body = {
+      pet_id: fd.get('pet_id'), reason: fd.get('reason'),
+      appointment_date: `${date}T${time}:00`, notes: fd.get('notes'),
+    };
+    const res = await fetch('/api/appointments/create', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const json = await res.json();
+    if (res.ok) { closeModal('modal-cita'); location.reload(); }
+    else { errEl.textContent = json.error ?? 'Error al agendar'; errEl.style.display=''; }
+    btn.textContent = 'Agendar cita'; btn.disabled = false;
+  });
+
+  // ── NUEVA MASCOTA FORM ────────────────────────
+  (document.getElementById('form-pet') as HTMLFormElement).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const body: Record<string,unknown> = {};
+    fd.forEach((v,k) => { if (v) body[k] = v; });
+    const res = await fetch('/api/pets/create', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    if (res.ok) { closeModal('modal-pet'); location.reload(); }
+    else {
+      const j = await res.json();
+      const errEl = document.getElementById('pet-error') as HTMLElement;
+      errEl.textContent = j.error ?? 'Error'; errEl.style.display='';
+    }
+  });
+
+  // ── PET DETAIL ────────────────────────────────
+  function openPetDetail(id: string, name: string, species: string, breed: string, weight: string, birth: string, photoUrl: string) {
+    document.getElementById('pet-detail-name')!.textContent = name;
+    const age = birth ? (() => { const y = new Date().getFullYear() - new Date(birth).getFullYear(); return `${y} año${y!==1?'s':''}`; })() : 'Desconocida';
+    const photoHtml = photoUrl
+      ? `<img id="pet-detail-img" src="${photoUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:16px"/>`
+      : `<svg id="pet-detail-img-placeholder" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="1.5" style="width:48px;height:48px"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 00-5 5v.5A3.5 3.5 0 007.5 19h9a3.5 3.5 0 003.5-3.5v-.5a5 5 0 00-5-5z"/></svg>`;
+    document.getElementById('pet-detail-body')!.innerHTML = `
+      <div class="pet-detail-header">
+        <div class="pet-detail-photo" style="position:relative;cursor:pointer" onclick="document.getElementById('pet-photo-file').click()" title="Cambiar foto">
+          ${photoHtml}
+          <div style="position:absolute;bottom:4px;right:4px;background:rgba(0,0,0,.55);border-radius:50%;width:24px;height:24px;display:flex;align-items:center;justify-content:center">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" style="width:13px;height:13px"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          </div>
+        </div>
+        <div class="pet-detail-info">
+          <h2>${name}</h2>
+          <div class="pet-detail-tags">
+            <span class="pet-tag">${species}</span>
+            ${breed ? `<span class="pet-tag" style="background:#f3e8ff;color:#9333ea">${breed}</span>` : ''}
+          </div>
+          <input type="hidden" id="pet-upload-id" value="${id}"/>
+          <input type="file" id="pet-photo-file" accept="image/*" style="display:none" onchange="uploadPetPhoto(this,'${id}')"/>
+          <p id="pet-photo-status" style="font-size:.72rem;color:var(--teal);margin-top:6px;display:none"></p>
+        </div>
+      </div>
+      <table class="info-table">
+        <tr><td>Especie</td><td>${species}</td></tr>
+        ${breed ? `<tr><td>Raza</td><td>${breed}</td></tr>` : ''}
+        ${weight ? `<tr><td>Peso</td><td>${weight} kg</td></tr>` : ''}
+        <tr><td>Edad</td><td>${age}</td></tr>
+      </table>
+      <div style="margin-top:20px">
+        <h3 style="font-size:.9rem;font-weight:700;margin-bottom:12px">Historial clínico</h3>
+        <div style="text-align:center;padding:24px;color:var(--muted);font-size:.85rem">
+          Los registros clínicos son cargados por el veterinario
+        </div>
+      </div>`;
+    openModal('modal-pet-detail');
+  }
+
+  async function uploadPetPhoto(input: HTMLInputElement, petId: string) {
+    const file = input.files?.[0];
+    if (!file) return;
+    const status = document.getElementById('pet-photo-status') as HTMLElement;
+    status.textContent = 'Subiendo foto...'; status.style.display = '';
+    // Upload image
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('type', 'pets');
+    const upRes = await fetch('/api/upload/image', { method: 'POST', body: fd });
+    if (!upRes.ok) { status.textContent = 'Error al subir imagen'; return; }
+    const { url } = await upRes.json();
+    // Update pet record
+    const updateRes = await fetch('/api/pets/update', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: petId, photo_url: url }),
+    });
+    if (updateRes.ok) {
+      status.textContent = 'Foto actualizada ✓';
+      const photoDiv = document.querySelector('.pet-detail-photo') as HTMLElement;
+      if (photoDiv) photoDiv.querySelector('svg, img')?.remove();
+      const img = document.createElement('img');
+      img.src = url; img.style.cssText = 'width:100%;height:100%;object-fit:cover;border-radius:16px';
+      photoDiv?.insertBefore(img, photoDiv.firstChild);
+      // Also update the card in the grid
+      setTimeout(() => location.reload(), 1200);
+    } else {
+      status.textContent = 'Error actualizando registro';
+    }
+  }
+
+  // ── CANCEL APPOINTMENT ────────────────────────
+  async function cancelAppt(id: string) {
+    if (!confirm('¿Confirmas la cancelación de esta cita?')) return;
+    const res = await fetch('/api/appointments/cancel', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ id }) });
+    if (res.ok) location.reload();
+    else alert('No se pudo cancelar. Intenta de nuevo.');
+  }
+
+  // Expose to global
+  (window as any).switchSection   = switchSection;
+  (window as any).openModal       = openModal;
+  (window as any).closeModal      = closeModal;
+  (window as any).toggleCart      = toggleCart;
+  (window as any).addToCart       = addToCart;
+  (window as any).updateQty       = updateQty;
+  (window as any).checkout        = checkout;
+  (window as any).cancelAppt      = cancelAppt;
+  (window as any).openPetDetail   = openPetDetail;
+  (window as any).uploadPetPhoto  = uploadPetPhoto;
+  (window as any).calPrev         = calPrev;
+  (window as any).calNext         = calNext;
+</script>
+</body>
+</html>

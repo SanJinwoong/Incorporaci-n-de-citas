@@ -1,0 +1,380 @@
+---
+import { createSupabaseServerClient } from '../lib/supabase';
+
+// Redirigir si ya está autenticado
+const supabase = createSupabaseServerClient(Astro.request, Astro.cookies);
+const { data: { user } } = await supabase.auth.getUser();
+
+if (user) {
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('role')
+    .eq('id', user.id)
+    .single();
+  if (profile) {
+    const routes: Record<string, string> = {
+      cliente: '/dashboard/cliente',
+      recepcionista: '/dashboard/recepcionista',
+      admin: '/dashboard/admin',
+    };
+    return Astro.redirect(routes[profile.role] ?? '/');
+  }
+}
+---
+
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="/favicon.svg" />
+  <title>Crear Cuenta — VetCare</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --navy: #0d1b2a; --text-dark: #0d1b2a;
+      --text-muted: #4a6580; --white: #ffffff;
+      --input-line: rgba(13,27,42,0.35);
+    }
+
+    html, body {
+      width: 100%; min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif;
+    }
+
+    .bg-wrapper {
+      position: fixed; inset: 0;
+      background: linear-gradient(180deg, #03111f 0%, #062040 35%, #0a3055 65%, #0d3d60 100%);
+      overflow: hidden; z-index: 0;
+    }
+    .bg-wrapper video {
+      position: absolute; inset: 0;
+      width: 100%; height: 100%;
+      object-fit: cover; opacity: 0.85;
+    }
+
+    nav {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 20px 48px;
+    }
+    .nav-logo {
+      font-size: 1.5rem; font-weight: 800;
+      color: var(--white); text-decoration: none;
+    }
+    .nav-links {
+      display: flex; align-items: center; gap: 36px; list-style: none;
+    }
+    .nav-links a {
+      color: var(--white); text-decoration: none;
+      font-size: 0.95rem; font-weight: 500; opacity: 0.92;
+    }
+    .btn-login-nav {
+      background: transparent; border: 2px solid var(--white);
+      color: var(--white); padding: 9px 28px; border-radius: 50px;
+      font-size: 0.95rem; font-weight: 600; cursor: pointer;
+      transition: background 0.25s, color 0.25s; font-family: inherit;
+      text-decoration: none;
+    }
+    .btn-login-nav:hover { background: var(--white); color: var(--navy); }
+
+    .page {
+      position: relative; z-index: 1; min-height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+      padding: 100px 16px 40px;
+    }
+
+    /* Apple Liquid Glass */
+    .glass-card {
+      width: 460px; max-width: 100%;
+      padding: 48px 44px 44px; border-radius: 28px;
+      background:
+        linear-gradient(160deg,
+          rgba(255, 255, 255, 0.22) 0%,
+          rgba(200, 228, 255, 0.10) 60%,
+          rgba(255, 255, 255, 0.05) 100%
+        );
+      backdrop-filter: blur(48px) saturate(2.2) brightness(1.12) contrast(0.92);
+      -webkit-backdrop-filter: blur(48px) saturate(2.2) brightness(1.12) contrast(0.92);
+      border: 1px solid rgba(255,255,255,0.45);
+      border-bottom-color: rgba(255,255,255,0.18);
+      border-right-color: rgba(255,255,255,0.18);
+      box-shadow:
+        0 40px 80px rgba(0,0,0,0.45), 0 8px 24px rgba(0,0,0,0.25),
+        inset 0 1.5px 0 rgba(255,255,255,0.6),
+        inset 0 -1px 0 rgba(0,0,0,0.12);
+      position: relative;
+    }
+    .glass-card::before {
+      content: '';
+      position: absolute; top: 0; left: 16%; right: 16%; height: 1px;
+      background: linear-gradient(90deg,
+        transparent 0%, rgba(255,255,255,0.8) 40%,
+        rgba(255,255,255,0.9) 50%, rgba(255,255,255,0.8) 60%, transparent 100%
+      );
+      border-radius: 50%;
+    }
+
+    .card-title {
+      font-size: 1.85rem; font-weight: 700; color: var(--text-dark);
+      text-align: center; margin-bottom: 8px; letter-spacing: -0.02em;
+    }
+    .card-subtitle {
+      text-align: center; color: var(--text-muted);
+      font-size: 0.9rem; margin-bottom: 32px;
+    }
+
+    .field { position: relative; margin-bottom: 24px; }
+    .field label {
+      display: block; font-size: 0.78rem; font-weight: 600;
+      color: var(--text-muted); text-transform: uppercase;
+      letter-spacing: 0.06em; margin-bottom: 6px;
+    }
+    .field input {
+      width: 100%; background: transparent;
+      border: none; border-bottom: 1.5px solid var(--input-line);
+      padding: 10px 40px 10px 0; font-size: 1rem;
+      color: var(--text-dark); font-family: inherit; outline: none;
+      transition: border-color 0.2s;
+    }
+    .field input::placeholder { color: var(--text-muted); }
+    .field input:focus { border-bottom-color: var(--navy); }
+    .field-icon {
+      position: absolute; right: 0; bottom: 10px;
+      color: var(--text-muted); font-size: 1.1rem; pointer-events: none;
+    }
+
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+
+    .btn-submit {
+      width: 100%; padding: 14px; background: var(--navy);
+      color: var(--white); border: none; border-radius: 50px;
+      font-size: 1rem; font-weight: 700; cursor: pointer;
+      transition: background 0.25s, transform 0.15s, box-shadow 0.25s;
+      font-family: inherit; margin-top: 8px;
+    }
+    .btn-submit:hover {
+      background: #162840; transform: translateY(-1px);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    }
+    .btn-submit:active { transform: translateY(0); }
+    .btn-submit.loading { pointer-events: none; opacity: 0.75; }
+    .btn-submit .spinner {
+      display: none; width: 18px; height: 18px;
+      border: 2.5px solid rgba(255,255,255,0.3); border-top-color: white;
+      border-radius: 50%; animation: spin 0.7s linear infinite; margin: 0 auto;
+    }
+    .btn-submit.loading .btn-text { display: none; }
+    .btn-submit.loading .spinner  { display: block; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .login-row {
+      text-align: center; margin-top: 20px;
+      font-size: 0.88rem; color: var(--text-muted);
+    }
+    .login-row a {
+      color: var(--text-dark); font-weight: 700;
+      text-decoration: none; transition: opacity 0.2s;
+    }
+    .login-row a:hover { opacity: 0.75; }
+
+    /* Alert */
+    .alert {
+      padding: 11px 16px; border-radius: 12px;
+      font-size: 0.87rem; font-weight: 500;
+      margin-bottom: 20px; display: none;
+    }
+    .alert.error {
+      background: rgba(220,53,69,0.14); color: #8b0000;
+      border: 1px solid rgba(220,53,69,0.3); display: block;
+    }
+    .alert.success {
+      background: rgba(25,135,84,0.14); color: #0a4d26;
+      border: 1px solid rgba(25,135,84,0.3); display: block;
+    }
+
+    /* Success overlay */
+    .success-overlay {
+      display: none; flex-direction: column; align-items: center;
+      justify-content: center; gap: 20px; text-align: center;
+    }
+    .success-overlay.show { display: flex; }
+    .success-overlay .check-icon {
+      width: 72px; height: 72px; border-radius: 50%;
+      background: rgba(25,135,84,0.15); border: 2px solid rgba(25,135,84,0.4);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 2rem;
+      animation: popIn 0.5s cubic-bezier(0.34,1.56,0.64,1);
+    }
+    @keyframes popIn {
+      from { transform: scale(0.3); opacity: 0; }
+      to   { transform: scale(1);   opacity: 1; }
+    }
+    .success-overlay h3 {
+      font-size: 1.45rem; font-weight: 700; color: var(--text-dark);
+    }
+    .success-overlay p { color: var(--text-muted); font-size: 0.95rem; }
+    .redirect-bar {
+      width: 100%; height: 4px; background: rgba(25,135,84,0.15);
+      border-radius: 2px; overflow: hidden; margin-top: 8px;
+    }
+    .redirect-bar-fill {
+      height: 100%; width: 0%;
+      background: #198754; border-radius: 2px;
+      animation: fillBar 2s linear forwards;
+    }
+    @keyframes fillBar { to { width: 100%; } }
+  </style>
+</head>
+<body>
+
+  <div class="bg-wrapper">
+    <video autoplay muted loop playsinline>
+      <source src="/videos/9328-219250446.mp4" type="video/mp4" />
+    </video>
+  </div>
+
+  <nav>
+    <a class="nav-logo" href="/">VetCare</a>
+    <ul class="nav-links">
+      <li><a href="/">Inicio</a></li>
+      <li><a href="/#about">Nosotros</a></li>
+      <li><a href="/#services">Servicios</a></li>
+      <li><a href="/#contact">Contacto</a></li>
+    </ul>
+    <a class="btn-login-nav" href="/?login=true">Login</a>
+  </nav>
+
+  <div class="page">
+    <div class="glass-card">
+
+      <!-- REGISTER FORM -->
+      <div id="formSection">
+        <h2 class="card-title">Crear cuenta</h2>
+        <p class="card-subtitle">Regístrate como cliente de VetCare</p>
+
+        <div class="alert" id="regAlert"></div>
+
+        <form id="regForm" novalidate>
+          <div class="field">
+            <label for="fullName">Nombre completo</label>
+            <input type="text" id="fullName" name="full_name"
+              placeholder="Tu nombre completo" autocomplete="name" required />
+            <span class="field-icon">👤</span>
+          </div>
+
+          <div class="row-2">
+            <div class="field">
+              <label for="regEmail">Email</label>
+              <input type="email" id="regEmail" name="email"
+                placeholder="tu@email.com" autocomplete="email" required />
+              <span class="field-icon">✉</span>
+            </div>
+            <div class="field">
+              <label for="regPhone">Teléfono</label>
+              <input type="tel" id="regPhone" name="phone"
+                placeholder="(opcional)" autocomplete="tel" />
+              <span class="field-icon">📱</span>
+            </div>
+          </div>
+
+          <div class="row-2">
+            <div class="field">
+              <label for="regPassword">Contraseña</label>
+              <input type="password" id="regPassword" name="password"
+                placeholder="Mínimo 8 caracteres" autocomplete="new-password" required />
+              <span class="field-icon">🔒</span>
+            </div>
+            <div class="field">
+              <label for="regConfirm">Confirmar contraseña</label>
+              <input type="password" id="regConfirm" name="confirm_password"
+                placeholder="Repite la contraseña" autocomplete="new-password" required />
+              <span class="field-icon">🔒</span>
+            </div>
+          </div>
+
+          <button type="submit" class="btn-submit" id="regBtn">
+            <span class="btn-text">Crear cuenta</span>
+            <span class="spinner"></span>
+          </button>
+        </form>
+
+        <div class="login-row">
+          ¿Ya tienes cuenta? <a href="/?login=true">Inicia sesión</a>
+        </div>
+      </div>
+
+      <!-- SUCCESS MESSAGE -->
+      <div class="success-overlay" id="successSection">
+        <div class="check-icon">✓</div>
+        <h3>¡Cuenta creada con éxito!</h3>
+        <p id="successMsg">Bienvenido a VetCare. Preparando tu espacio…</p>
+        <div class="redirect-bar">
+          <div class="redirect-bar-fill"></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <script>
+    const form        = document.getElementById('regForm') as HTMLFormElement;
+    const alertBox    = document.getElementById('regAlert') as HTMLElement;
+    const submitBtn   = document.getElementById('regBtn') as HTMLButtonElement;
+    const formSection = document.getElementById('formSection') as HTMLElement;
+    const successSect = document.getElementById('successSection') as HTMLElement;
+    const successMsg  = document.getElementById('successMsg') as HTMLElement;
+
+    const showAlert = (msg: string, type: 'error' | 'success') => {
+      alertBox.textContent = msg;
+      alertBox.className = `alert ${type}`;
+    };
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      alertBox.className = 'alert';
+
+      const password = (document.getElementById('regPassword') as HTMLInputElement).value;
+      const confirm  = (document.getElementById('regConfirm')  as HTMLInputElement).value;
+
+      if (password !== confirm) {
+        showAlert('Las contraseñas no coinciden.', 'error');
+        return;
+      }
+      if (password.length < 8) {
+        showAlert('La contraseña debe tener al menos 8 caracteres.', 'error');
+        return;
+      }
+
+      submitBtn.classList.add('loading');
+
+      try {
+        const body = new FormData(form);
+        const res  = await fetch('/api/auth/register', { method: 'POST', body });
+        const json = await res.json();
+
+        if (!res.ok || !json.ok) {
+          showAlert(json.error ?? 'Error al crear la cuenta.', 'error');
+          submitBtn.classList.remove('loading');
+          return;
+        }
+
+        // Show success
+        formSection.style.display = 'none';
+        successSect.classList.add('show');
+        successMsg.textContent = json.message ?? '¡Bienvenido a VetCare!';
+
+        setTimeout(() => {
+          window.location.href = json.redirect ?? '/dashboard/cliente';
+        }, 2200);
+
+      } catch {
+        showAlert('Error de conexión. Intenta de nuevo.', 'error');
+        submitBtn.classList.remove('loading');
+      }
+    });
+  </script>
+
+</body>
+</html>
